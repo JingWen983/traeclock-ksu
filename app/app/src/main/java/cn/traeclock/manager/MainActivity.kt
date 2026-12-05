@@ -158,7 +158,17 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun TraeClockApp() {
-    val controller = remember { top.yukonga.miuix.kmp.theme.ThemeController(top.yukonga.miuix.kmp.theme.ColorSchemeMode.System) }
+    // 莫奈取色：Android 12+ 直接从系统壁纸派生主题色（13+ 读 theme_customization_overlay_packages 的种子色，
+    // 12 读 system_accent* MD3 角色），深浅仍跟随系统。低于 12 没有系统 palette，退回 Miuix 默认调色板。
+    val controller = remember {
+        top.yukonga.miuix.kmp.theme.ThemeController(
+            colorSchemeMode = if (android.os.Build.VERSION.SDK_INT >= 31) {
+                top.yukonga.miuix.kmp.theme.ColorSchemeMode.MonetSystem
+            } else {
+                top.yukonga.miuix.kmp.theme.ColorSchemeMode.System
+            },
+        )
+    }
     top.yukonga.miuix.kmp.theme.MiuixTheme(controller = controller) {
         var tab by remember { mutableIntStateOf(0) }
         // 关于页：二级页面（顶栏返回、隐藏玻璃底栏），从设置页入口进入
@@ -182,13 +192,13 @@ fun TraeClockApp() {
         // 不再用 surface 亮度反推 —— 后者在浅色 palette 上可能误判，导致「浅色模式
         // 背景不生效」（被判成深色 → 底色走了纯黑/顶栏被刷同色）。
         val isDarkTheme = androidx.compose.foundation.isSystemInDarkTheme()
-        // 深色 = 纯黑页 + #242424 卡片；浅色 = 纯白页 + 浅灰卡片（HyperNavBar 同款层次）。
-        // Miuix 浅色 surfaceContainer 实测仅 #FCFCFC，与纯白 background 只差 2~3 个色阶，
-        // 肉眼分不出边界（用户反馈「浅色模式背景不生效」）。所以浅色卡片另行加深一档。
+        // 颜色全部来自当前调色板（莫奈取色后即壁纸色系），不再写死任何 hex。
+        // 深色页底仍用纯黑（OLED 省电且与 Miuix 深色 background 同色）。
         val appBackground = if (isDarkTheme) Color.Black else MiuixTheme.colorScheme.background
-        // 卡片底色：深色沿用 palette 的 surfaceContainer(#242424)；浅色用更明确的浅灰
+        // 卡片底色：浅色 palette 的 surfaceContainer 与 background 只差 2~3 个色阶，肉眼分不出边界
+        // （用户反馈「浅色模式背景不生效」），所以用高一档的 surfaceContainerHigh；深色沿用 surfaceContainer。
         val cardColor =
-            if (isDarkTheme) MiuixTheme.colorScheme.surfaceContainer else Color(0xFFF2F2F2)
+            if (isDarkTheme) MiuixTheme.colorScheme.surfaceContainer else MiuixTheme.colorScheme.surfaceContainerHigh
         val barColor = if (hazeState != null) androidx.compose.ui.graphics.Color.Transparent else appBackground
 
         // liquid-glass bottom bar backdrop: content is captured into a layer

@@ -76,7 +76,7 @@ import top.yukonga.miuix.kmp.blur.blur
 import top.yukonga.miuix.kmp.blur.drawBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
-import top.yukonga.miuix.kmp.material.EdgeStrokes
+import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
 import top.yukonga.miuix.kmp.material.edgeStroke
 import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -91,8 +91,7 @@ import kotlin.math.sin
 val LocalLiquidGlassTabScale = staticCompositionLocalOf { { 1f } }
 
 // 0.9.5：blur.highlight（Highlight/BloomStroke/LightSource）整体下线，边缘光改为
-// miuix-material 的 EdgeStroke；沿用 OS3「中号浅色」预设，按下进度改 alpha。
-private val iosIndicatorEdgeStroke = EdgeStrokes.MiddleLight
+// miuix-material 的 EdgeStroke（GlassEdgeStrokes.forTheme：浅色取中号白描边、深色取中号暗描边）。
 
 @Composable
 fun RowScope.LiquidGlassNavigationBarItem(
@@ -152,6 +151,8 @@ fun LiquidGlassNavigationBar(
     // inline isInDarkTheme (surface luminance < 0.5 = dark), from the util
     val _surface = MiuixTheme.colorScheme.surface
     val isInDark = 0.2126f * _surface.red + 0.7152f * _surface.green + 0.0722f * _surface.blue < 0.5f
+    // 描边预设跟随主题（深色用暗描边，否则白描边在深色玻璃上会糊成一片）
+    val indicatorStroke = GlassEdgeStrokes.forTheme(isInDark)
     val pillShape = remember { CircleShape }
     val containerColor = if (isBlurEnabled) surfaceContainer.copy(0.4f) else surfaceContainer
 
@@ -309,7 +310,7 @@ fun LiquidGlassNavigationBar(
                                 scaleY = s
                             },
                             onDrawSurface = { drawRect(containerColor) },
-                        ).edgeStroke(shape = pillShape, stroke = iosIndicatorEdgeStroke, alpha = 0.75f)
+                        ).edgeStroke(shape = pillShape, stroke = indicatorStroke, alpha = 0.75f)
                     } else {
                         Modifier.background(containerColor, pillShape)
                     },
@@ -407,6 +408,11 @@ fun LiquidGlassNavigationBar(
                                 )
                                 drawRect(Color.Black.copy(alpha = 0.03f * progress))
                             },
+                        )
+                        .edgeStroke(
+                            shape = pillShape,
+                            stroke = indicatorStroke,
+                            alpha = dampedDragAnimation.pressProgress,
                         )
                         .innerShadow(shape = pillShape) {
                             InnerShadow(

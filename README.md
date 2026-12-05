@@ -30,6 +30,8 @@
 - **WorkBuddy / CodeBuddy**（codebuddy.cn）：双域名探测、已签容错、401 刷新一次重试、上游失败详情（error/error_description）透传、奖励宽容解析 + 余额差值兜底、机器/会话双指纹、扫码 OAuth（copilot.tencent.com state 流）
 - **豆包**：桌面端 cookie 解密功能**不可移植**，未包含。
 
+> **v0.5.31**：配色改成**莫奈取色**（`ColorSchemeMode.MonetSystem`，Android 12+ 从系统壁纸派生主题色、13+ 读 theme overlay 的种子色，低于 12 回落默认调色板），页面/卡片底色全部取自 palette，不再写死 hex；底部玻璃栏的描边预设改为 `GlassEdgeStrokes.forTheme(isDark)`（深色用暗描边），滑动指示器补回按压缩放时的描边光；「关于」页技术栈显示 `Miuix 0.9.5`（去掉 `-rc04` 后缀，版本仍来自 `BuildConfig`）。
+>
 > **v0.5.30**：「关于」页的技术栈版本改为从构建期同步（`BuildConfig.MIUIX_VERSION`），不再手写死 `Miuix 0.9.4` 这类字面量——以后升 Miuix 不会再出现显示与实际依赖不一致。
 >
 > **v0.5.29**：管理器 App 升级到 Miuix（HyperOS Compose）**0.9.5-rc04**——Kotlin/CMP 基线抬到 2.5.0 / 1.13.0；图标库换成 `miuix-icons-symbol`（`MiuixIcons.Symbol.*`）；`RuntimeShader`/`isRuntimeShaderSupported`/`asBrush` 等渲染原语迁到 `miuix-material`；旧 `blur.highlight`（BloomStroke/LightSource/LightPosition）整体下线，底部液体玻璃栏的描边光改用 `EdgeStrokes.MiddleLight` + `Modifier.edgeStroke`；`Backdrop.drawBackdrop` 的 `downscaleFactor` 由 `Int` 改为 `Float`。守护进程与签到逻辑无改动。
