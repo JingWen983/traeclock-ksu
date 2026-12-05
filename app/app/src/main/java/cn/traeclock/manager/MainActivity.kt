@@ -37,7 +37,7 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Add
 import top.yukonga.miuix.kmp.icon.symbol.Back
 import top.yukonga.miuix.kmp.icon.symbol.Contacts
-import top.yukonga.miuix.kmp.icon.symbol.Home
+import top.yukonga.miuix.kmp.icon.symbol.HomeScreen
 import top.yukonga.miuix.kmp.icon.symbol.Notes
 import top.yukonga.miuix.kmp.icon.symbol.Refresh
 import top.yukonga.miuix.kmp.icon.symbol.Settings
@@ -167,7 +167,7 @@ fun TraeClockApp() {
         androidx.activity.compose.BackHandler(enabled = showAbout) { showAbout = false }
         val tabs = listOf("主页", "账号", "日志", "设置")
         val icons = listOf(
-            MiuixIcons.Symbol.Home,
+            MiuixIcons.Symbol.HomeScreen,
             MiuixIcons.Symbol.Contacts,
             MiuixIcons.Symbol.Notes,
             MiuixIcons.Symbol.Settings,
@@ -301,7 +301,7 @@ fun TraeClockApp() {
 @Composable
 private fun LiquidGlassBottomBar(
     tabs: List<String>,
-    icons: List<androidx.compose.ui.graphics.vector.ImageVector>,
+    icons: List<top.yukonga.miuix.kmp.symbol.VariableSymbol>,
     selected: Int,
     onSelect: (Int) -> Unit,
     backdrop: top.yukonga.miuix.kmp.blur.Backdrop,

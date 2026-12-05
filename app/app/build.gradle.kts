@@ -72,6 +72,8 @@ dependencies {
     // HyperNavBar-style chrome: variable symbol icons + blur + Haze progressive top bar
     implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:$miuixVersion")
     implementation("top.yukonga.miuix.kmp:miuix-blur-android:$miuixVersion")
+    // 0.9.5 起 RuntimeShader / isRuntimeShaderSupported / EdgeStroke 等渲染原语在 material
+    implementation("top.yukonga.miuix.kmp:miuix-material-android:$miuixVersion")
     implementation("dev.chrisbanes.haze:haze:1.7.3")
     implementation("com.github.topjohnwu.libsu:core:5.2.2")
     implementation("com.github.topjohnwu.libsu:service:5.2.2")
