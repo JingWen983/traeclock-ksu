@@ -7,7 +7,7 @@
 
 SKIPUNZIP=0
 
-ui_print "- TraeClock: 多账号签到模块 (Trae / WorkBuddy / Qoder)"
+ui_print "- TraeClock: 多账号签到模块 (Trae / WorkBuddy)"
 ui_print "- 数据目录: /data/adb/traeclock"
 
 # ABI gate: the module ships one binary set per ABI directory

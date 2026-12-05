@@ -1,5 +1,5 @@
 //! TraeClock core — platform-agnostic port of TraeWorkAssistant's
-//! check-in + anti-risk-control protocol layer (Trae / WorkBuddy / Qoder).
+//! check-in + anti-risk-control protocol layer (Trae / WorkBuddy).
 //!
 //! Everything in this crate must build without any OS- or desktop-specific
 //! dependency so the same code can run in the Android daemon and be unit
@@ -18,7 +18,6 @@ pub mod events;
 pub mod trae;
 pub mod trae_oauth;
 pub mod workbuddy;
-pub mod qoder;
 pub mod credits;
 
 mod alias;

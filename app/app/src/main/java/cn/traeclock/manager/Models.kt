@@ -4,13 +4,11 @@ package cn.traeclock.manager
 object Apps {
     const val TRAE = "trae"
     const val WB = "wb"
-    const val QODER = "qoder"
-    val ALL = listOf(TRAE, WB, QODER)
+    val ALL = listOf(TRAE, WB)
 
     fun displayName(app: String) = when (app) {
         TRAE -> "Trae"
         WB -> "WorkBuddy"
-        QODER -> "Qoder"
         else -> app
     }
 }

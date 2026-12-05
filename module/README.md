@@ -1,6 +1,6 @@
 # TraeClock KernelSU 模块
 
-多账号签到守护进程（Trae / WorkBuddy / Qoder），由 CI 从 `daemon/` 源码交叉编译后按 ABI 装入本目录的 `bin/<abi>/`。
+多账号签到守护进程（Trae / WorkBuddy），由 CI 从 `daemon/` 源码交叉编译后按 ABI 装入本目录的 `bin/<abi>/`。
 
 ## 安装
 

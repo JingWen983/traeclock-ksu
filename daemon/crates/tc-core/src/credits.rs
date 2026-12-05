@@ -7,8 +7,6 @@
 //! - WorkBuddy: `POST {region}/billing/meter/get-user-resource-summary`
 //!   (+paid/free packages with PackageCodes) → balance = top-level Remaining/Balance
 //!   keys else Σ CycleRemainCapacity; packages with expire chains.
-//! - Qoder: `GET {openapi}/sash/api/v2/me/usage` → qoderUsage.userQuota/addOnQuota
-//!   pairs (remaining / total-used clamp-0), plan expires, total fallback dig.
 //! Red line: tokens never appear in outputs.
 //!
 //! NOTE: responses are parsed leniently and returned as JSON so the manager
@@ -21,7 +19,7 @@ use crate::envelope::dig;
 use crate::fingerprint;
 use crate::http;
 use crate::jwt;
-use crate::store::{Account, Store, APP_QODER, APP_TRAE, APP_WB};
+use crate::store::{Account, Store, APP_TRAE, APP_WB};
 use crate::trae;
 
 /// Sentinel expire (2100-01-01) meaning "never expires" (source convention).
@@ -34,13 +32,13 @@ pub struct CreditRow {
     pub name: String,
     pub ok: bool,
     pub message: String,
-    /// Balance for WB (billing meter) / total for Trae & Qoder.
+    /// Balance for WB (billing meter) / total for Trae.
     pub balance: Option<f64>,
-    /// Trae: 通用 pack sum; Qoder: subscription (plan) remaining.
+    /// Trae: 通用 pack sum.
     pub general: Option<f64>,
-    /// Trae: Work pack sum; Qoder: addOn (resource package) remaining.
+    /// Trae: Work pack sum.
     pub work: Option<f64>,
-    /// Used portion this cycle (Qoder plan.used).
+    /// Used portion this cycle.
     pub used: Option<f64>,
     /// Earliest expiry (unix seconds; NEVER_EXPIRE_TS when a pack is permanent).
     pub earliest_expire: Option<i64>,
@@ -430,80 +428,6 @@ fn to_ts(v: Option<&Value>) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp())
 }
 
-// ── Qoder ────────────────────────────────────────────────────────────────────
-
-/// Qoder balance via sash usage (port of qoder_credits::parse_usage core).
-pub fn qoder_credits(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> CreditRow {
-    let name = if acc.name.is_empty() { acc.user_id.clone() } else { acc.name.clone() };
-    let mut row = CreditRow::empty(APP_QODER, &acc.user_id, &name);
-    let creds = crate::qoder::QoderCreds::from_value(acc.qoder_creds.as_ref());
-    if creds.access_token.is_empty() {
-        row.message = "无可用凭证".into();
-        return row;
-    }
-    let headers = crate::qoder::build_auth_headers(cfg, &creds);
-    let url = format!("{}/sash/api/v2/me/usage", crate::qoder::OPEN_API_BASE);
-    let (status, body, raw) = http::get_json(agent, &url, &headers);
-    if status != 200 {
-        row.message = format!("usage 不可用（HTTP {status}）: {}", short(&raw));
-        return row;
-    }
-    let Some(b) = body else {
-        row.message = "usage 响应非 JSON".into();
-        return row;
-    };
-    let q = b.get("qoderUsage");
-    let (plan, plan_used) = quota_pair(q.and_then(|v| v.get("userQuota")));
-    let (addon, _addon_used) = quota_pair(q.and_then(|v| v.get("addOnQuota")));
-    let plan_expires_at = q
-        .and_then(|v| v.get("expiresAt"))
-        .and_then(Value::as_i64)
-        .map(|ms| {
-            chrono::DateTime::from_timestamp_millis(ms)
-                .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-    let total = match (plan, addon) {
-        (Some(p), Some(a)) => Some(p + a),
-        (Some(p), None) | (None, Some(p)) => Some(p),
-        _ => dig(&b, &["totalRemaining", "remainingCredits", "remaining", "balance"]).and_then(|v| v.as_f64()),
-    };
-    if plan.is_none() && addon.is_none() && total.is_none() {
-        row.message = "usage 结构未识别（接口可能已变更）".into();
-        return row;
-    }
-    // addOn package → dashboard entry with the qoderUsage-level expiry date
-    if let Some(a) = addon {
-        row.packs.push(json!({
-            "kind": "资源包",
-            "source": "addon",
-            "remaining": a,
-            "total": Value::Null,
-            "expire_time": NEVER_EXPIRE_TS,
-            "expire_text": plan_expires_at,
-        }));
-    }
-    row.ok = true;
-    row.balance = total.map(r2);
-    row.general = plan.map(r2);
-    row.work = addon.map(r2);
-    row.used = plan_used.map(r2);
-    row
-}
-
-/// quota 子对象 → (remaining, used)；remaining 缺失时 total-used 推导并钳 0
-/// （防服务端脏数据的「负积分」）。
-fn quota_pair(q: Option<&Value>) -> (Option<f64>, Option<f64>) {
-    let Some(q) = q else { return (None, None) };
-    let used = q.get("used").and_then(|v| v.as_f64());
-    let remaining = q
-        .get("remaining")
-        .and_then(|v| v.as_f64())
-        .or_else(|| q.get("total").and_then(|v| v.as_f64()).map(|t| (t - used.unwrap_or(0.0)).max(0.0)));
-    (remaining, used)
-}
-
 fn short(s: &str) -> String {
     s.chars().take(120).collect()
 }
@@ -517,7 +441,6 @@ pub fn account_balance(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> O
     let row = match acc.app.as_str() {
         crate::store::APP_TRAE => trae_credits(agent, cfg, acc),
         crate::store::APP_WB => wb_credits(agent, cfg, acc),
-        crate::store::APP_QODER => qoder_credits(agent, cfg, acc),
         _ => return None,
     };
     if !row.ok {
@@ -539,7 +462,6 @@ pub fn refresh_all(store: &Store, cfg: &AppConfig) -> Value {
         let row = match a.app.as_str() {
             APP_TRAE => trae_credits(&agent, cfg, a),
             APP_WB => wb_credits(&agent, cfg, a),
-            APP_QODER => qoder_credits(&agent, cfg, a),
             _ => continue,
         };
         rows.push(row);

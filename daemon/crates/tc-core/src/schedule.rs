@@ -86,7 +86,7 @@ fn seconds_until_today_min(now: DateTime<Local>, target_min: u32) -> i64 {
 /// Per-day per-app stable pseudo-random pick inside [start, end).
 /// Uses sha256(date|app|window) so every daemon restart re-derives the same
 /// pick — no state file needed, and the pattern differs per app (no sync
-/// across Trae/WB/Qoder rounds).
+/// across Trae/WB rounds).
 fn jitter_pick_min(_cfg: &AppConfig, date: &str, app: &str, start_min: u32, end_min: u32) -> u32 {
     let span = (end_min - start_min).max(1);
     let h = crate::util::sha256_hex(&format!("traeclock-window:{date}|{app}|{start_min}-{end_min}"));

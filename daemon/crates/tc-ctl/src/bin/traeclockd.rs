@@ -16,7 +16,7 @@ use chrono::{DateTime, Local, Timelike};
 use tc_core::config::AppConfig;
 use tc_core::events::{Event, Sink};
 use tc_core::schedule;
-use tc_core::store::{Store, APP_QODER, APP_TRAE, APP_WB};
+use tc_core::store::{Store, APP_TRAE, APP_WB};
 
 const DATA_DIR_ENV: &str = "TRAECLOCK_DATA_DIR";
 const DEFAULT_DATA_DIR: &str = "/data/adb/traeclock";
@@ -82,7 +82,7 @@ fn main() {
     ));
     let cfg0 = store.config();
     log.info(&format!(
-        "window {:02}:{:02}-{:02}:{:02} jitter={} gap={}s apps(t/w/q)={}/{}/{}",
+        "window {:02}:{:02}-{:02}:{:02} jitter={} gap={}s apps(t/w)={}/{}",
         cfg0.window_start_min / 60,
         cfg0.window_start_min % 60,
         cfg0.window_end_min / 60,
@@ -91,7 +91,6 @@ fn main() {
         cfg0.account_gap_secs,
         cfg0.enable_trae,
         cfg0.enable_wb,
-        cfg0.enable_qoder,
     ));
 
     loop {
@@ -112,11 +111,10 @@ fn main() {
 fn run_due_apps(store: &Store, cfg: &AppConfig, log: &Log) {
     let now = Local::now();
     let now_min = now.hour() * 60 + now.minute();
-    for app in [APP_TRAE, APP_WB, APP_QODER] {
+    for app in [APP_TRAE, APP_WB] {
         let enabled = match app {
             APP_TRAE => cfg.enable_trae,
-            APP_WB => cfg.enable_wb,
-            _ => cfg.enable_qoder,
+            _ => cfg.enable_wb,
         };
         if !enabled {
             continue;
@@ -187,11 +185,10 @@ fn next_wake_secs(store: &Store, cfg: &AppConfig) -> i64 {
     let now_min = now.hour() * 60 + now.minute();
     let mut best = 86400i64;
 
-    for app in [APP_TRAE, APP_WB, APP_QODER] {
+    for app in [APP_TRAE, APP_WB] {
         let enabled = match app {
             APP_TRAE => cfg.enable_trae,
-            APP_WB => cfg.enable_wb,
-            _ => cfg.enable_qoder,
+            _ => cfg.enable_wb,
         };
         if !enabled {
             continue;

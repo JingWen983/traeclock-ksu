@@ -224,28 +224,64 @@ fn checkin_one(
     cfg: &AppConfig,
     cooldowns: &mut CooldownState,
     acc: &Account,
-) -> (AccountStatus, String, String, Option<i64>, i64, Option<&'static str>, i64) {
-    let name = if acc.name.is_empty() { acc.user_id.clone() } else { acc.name.clone() };
+) -> (AccountStatus, String, String, Option<i64>, i64, Option<&'static str>, i64, Option<i64>) {
     let Some(jwt_raw) = acc.jwt.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     else {
+        // v0.5.28：此前这里把账号昵称当失败文案——用户只看到「失败：昵称」，
+        // 既没有 error_type 也不落冷却，一天空转约 8 轮（上游同款修复）。
+        let msg = "未配置 JWT（请在账号页重新登录）".to_string();
+        cooldowns.update(&acc.user_id, "NoJwt", -1, &msg);
         return (
             AccountStatus::Fail,
             acc.user_id.clone(),
-            name,
+            msg,
             None,
             0,
+            Some("NoJwt"),
+            -1,
             None,
-            0,
         );
     };
     let info = jwt::parse(&jwt_raw);
-    let uid = info.user_id.clone().unwrap_or_default();
+    // v0.5.28（上游 M1）：JWT 存在但解析不出 user_id = 损坏/不完整 → BadJwt 永久类。
+    // 旧实现 uid 退化成空串，派生出的设备指纹服务端从未见过（1001 认证失败），
+    // 还按可重试的 Unknown 处理，全天反复无效重试；摘要键用账号自身 user_id，
+    // 避免多个损坏账号撞同一个空键。
+    let Some(uid) = info.user_id.clone() else {
+        let msg = "JWT 无法解析（损坏或不完整），请重新登录".to_string();
+        cooldowns.update(&acc.user_id, "BadJwt", -1, &msg);
+        return (
+            AccountStatus::Fail,
+            acc.user_id.clone(),
+            msg,
+            None,
+            0,
+            Some("BadJwt"),
+            -1,
+            None,
+        );
+    };
     let dev = device_for(cfg, &uid);
 
     // status pre-check: skip already-checked-in accounts
     let pre = status_check(agent, cfg, &jwt_raw, &dev);
     if pre.ok && pre.checked_in == Some(true) {
-        return (AccountStatus::Already, uid, pre.message, pre.credits, 0, None, 0);
+        return (AccountStatus::Already, uid, pre.message, pre.credits, 0, None, 0, Some(0));
+    }
+    // v0.5.28：预检已明确「服务端拒绝认证」时不再盲发 claim（必然同样被拒），
+    // 直接按 AuthRejected 永久处理——省一次请求，文案也更准。
+    if !pre.ok && is_auth_rejected_error(&pre.message) {
+        cooldowns.update(&uid, "AuthRejected", -1, &pre.message);
+        return (
+            AccountStatus::Fail,
+            uid,
+            pre.message,
+            None,
+            0,
+            Some("AuthRejected"),
+            -1,
+            None,
+        );
     }
 
     // claim
@@ -259,7 +295,7 @@ fn checkin_one(
         };
         let (credits, delta, _src) =
             resolve_claim_credits(claim_data.as_ref(), pre.credits, Some(&mut recheck));
-        return (AccountStatus::Success, uid, msg, credits, delta, None, 0);
+        return (AccountStatus::Success, uid, msg, credits, delta, None, 0, code);
     }
     let (mut error_type, mut cooldown_secs) = classify_error(http_status, code);
     // 「服务端拒绝认证」（issue #128）：HTTP 200 + 业务码拒绝的凭证级失效，重试与
@@ -274,17 +310,30 @@ fn checkin_one(
         error_type = "DeviceSigned";
         cooldown_secs = secs_until_next_checkin_reset();
     }
+    // v0.5.28：失败原因透传 HTTP 状态 + 业务码——此前只剩一句服务端文案，
+    // 用户无法判断是凭证死了、风控还是接口变更（服务端文案也可能为空）。
+    let detail = match code {
+        Some(c) => format!("{msg}（HTTP {http_status} / code {c}）"),
+        None => {
+            if http_status == 0 {
+                msg.clone()
+            } else {
+                format!("{msg}（HTTP {http_status}）")
+            }
+        }
+    };
     if error_type != "Unknown" {
-        cooldowns.update(&uid, error_type, cooldown_secs, &msg);
+        cooldowns.update(&uid, error_type, cooldown_secs, &detail);
     }
     (
         AccountStatus::Fail,
         uid,
-        msg,
+        detail,
         None,
         0,
         if error_type == "Unknown" { None } else { Some(error_type) },
         cooldown_secs,
+        code,
     )
 }
 
@@ -355,7 +404,7 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
             }
         }
 
-        let (status, uid, msg, credits, delta, error_type, cd_secs) =
+        let (status, uid, msg, credits, delta, error_type, cd_secs, code) =
             checkin_one(&agent, cfg, &mut cooldowns, acc);
         match status {
             AccountStatus::Already => {
@@ -399,10 +448,10 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
                 } else {
                     None
                 };
-                sink.emit(&Event::account_fail(idx, &uid, &name, &msg, None, error_type, until));
+                sink.emit(&Event::account_fail(idx, &uid, &name, &msg, code, error_type, until));
                 results.push(json!({
                     "name": name, "user_id": uid, "ok": false, "message": msg,
-                    "error_type": error_type, "cooldown_until": until,
+                    "code": code, "error_type": error_type, "cooldown_until": until,
                 }));
             }
         }
@@ -486,6 +535,57 @@ mod tests {
         // override wins over android default
         assert_eq!(get("x-lscbd-platform").unwrap(), "windows");
         assert_eq!(get("x-device-type").unwrap(), "android");
+    }
+
+    /// v0.5.28：未配置 JWT 必须给出可读原因（此前把账号昵称当文案，用户只看到
+    /// 「失败：昵称」），并落永久冷却 NoJwt——重新登录即由 clear_cooldowns 解除。
+    #[test]
+    fn missing_jwt_reports_reason_not_name() {
+        let agent = http::agent(5);
+        let cfg = AppConfig::default();
+        let mut cd = CooldownState::default();
+        let acc = Account {
+            app: crate::store::APP_TRAE.into(),
+            user_id: "u1".into(),
+            name: "我的Trae".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let (status, uid, msg, _, _, err, cooldown, code) =
+            checkin_one(&agent, &cfg, &mut cd, &acc);
+        assert_eq!(status, AccountStatus::Fail);
+        assert_eq!(uid, "u1");
+        assert_ne!(msg, "我的Trae");
+        assert!(msg.contains("未配置 JWT"), "{msg}");
+        assert_eq!(err, Some("NoJwt"));
+        assert_eq!(cooldown, -1);
+        assert_eq!(code, None);
+        assert_eq!(cd.map.cooldowns["u1"].until, 9_999_999_999);
+    }
+
+    /// v0.5.28（上游 M1）：JWT 存在但损坏 → BadJwt 永久类，键用账号自身 user_id
+    /// （不派生空 uid，多个损坏账号不会撞同一个键、也不盲发请求）。
+    #[test]
+    fn bad_jwt_is_permanent_and_keeps_account_key() {
+        let agent = http::agent(5);
+        let cfg = AppConfig::default();
+        let mut cd = CooldownState::default();
+        let acc = Account {
+            app: crate::store::APP_TRAE.into(),
+            user_id: "u2".into(),
+            name: "坏凭证".into(),
+            enabled: true,
+            jwt: Some("not-a-jwt".into()),
+            ..Default::default()
+        };
+        let (status, uid, msg, _, _, err, cooldown, _) =
+            checkin_one(&agent, &cfg, &mut cd, &acc);
+        assert_eq!(status, AccountStatus::Fail);
+        assert_eq!(uid, "u2");
+        assert!(msg.contains("JWT 无法解析"), "{msg}");
+        assert_eq!(err, Some("BadJwt"));
+        assert_eq!(cooldown, -1);
+        assert_eq!(cd.map.cooldowns["u2"].until, 9_999_999_999);
     }
 
     #[test]

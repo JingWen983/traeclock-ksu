@@ -777,7 +777,6 @@ fun AccountsPage() {
         var traeUrl by remember { mutableStateOf<String?>(null) }
         var wbState by remember { mutableStateOf<String?>(null) }
         var wbUrl by remember { mutableStateOf<String?>(null) }
-        var qoderUrl by remember { mutableStateOf<String?>(null) }
         var showAddSheet by remember { mutableStateOf(false) }
 
         fun refresh() = scope.launch {
@@ -788,7 +787,7 @@ fun AccountsPage() {
         LaunchedEffect(filter) { refresh() }
 
         fun closeFlow() {
-            activeFlow = null; traeUrl = null; wbState = null; wbUrl = null; qoderUrl = null
+            activeFlow = null; traeUrl = null; wbState = null; wbUrl = null
         }
 
         // start the chosen flow after the account-type picker
@@ -816,11 +815,6 @@ fun AccountsPage() {
                         wbUrl = j?.get("auth_url")?.asString
                         if (wbUrl == null) result = "❌ 获取登录链接失败" else activeFlow = "wb"
                     }
-                    Apps.QODER -> {
-                        val j = withContext(Dispatchers.IO) { RootCtl.call("qoder-start").json() }
-                        qoderUrl = j?.get("auth_url")?.asString
-                        if (qoderUrl == null) result = "❌ 发起设备流失败" else activeFlow = "qoder"
-                    }
                 }
             }
         }
@@ -828,11 +822,10 @@ fun AccountsPage() {
         // Full-screen login webview (same behavior as the removed tab)
         if (activeFlow != null) {
             EmbeddedLoginWebview(
-                url = traeUrl ?: wbUrl ?: qoderUrl.orEmpty(),
+                url = traeUrl ?: wbUrl.orEmpty(),
                 title = when (activeFlow) {
                     "trae" -> "Trae 登录"
-                    "wb" -> "WorkBuddy 登录"
-                    else -> "Qoder 授权"
+                    else -> "WorkBuddy 登录"
                 },
                 onClose = { closeFlow() },
                 onTraeCallback = { cbUrl ->
@@ -871,22 +864,6 @@ fun AccountsPage() {
                         }
                         result = "❌ 轮询超时（$last）"
                         closeFlow()
-                    }
-                },
-                onQoderFinish = {
-                    scope.launch {
-                        val r = withContext(Dispatchers.IO) { RootCtl.qoderWait(240) }
-                        val lines = r.stdout.lines().filter { it.trim().startsWith("{") }
-                        val j = lines.lastOrNull()?.let {
-                            runCatching { com.google.gson.JsonParser.parseString(it).asJsonObject }.getOrNull()
-                        }
-                        result = when {
-                            j?.has("ok") == true && j.get("ok").asBoolean -> "✅ Qoder 授权成功：${j.get("user_id")?.asString ?: ""}"
-                            j?.has("error") == true -> "❌ ${j.get("error").asString}"
-                            else -> "❌ ${r.stdout.take(160)}"
-                        }
-                        closeFlow()
-                        refresh()
                     }
                 },
             )
@@ -972,6 +949,20 @@ fun AccountsPage() {
                                     )
                                 }
                                 TextButton(
+                                    text = "解除冷却",
+                                    onClick = {
+                                        scope.launch {
+                                            val n = withContext(Dispatchers.IO) { RootCtl.clearCooldown(a.userId) }
+                                            result = when {
+                                                n == null -> "❌ 解除冷却失败"
+                                                n > 0 -> "✅ 已解除该账号冷却（$n 条）"
+                                                else -> "该账号当前没有冷却记录"
+                                            }
+                                            refresh()
+                                        }
+                                    },
+                                )
+                                TextButton(
                                     text = "删除",
                                     onClick = {
                                         scope.launch {
@@ -1032,7 +1023,6 @@ fun AccountsPage() {
                     listOf(
                         Apps.TRAE to "Trae",
                         Apps.WB to "WorkBuddy",
-                        Apps.QODER to "Qoder",
                     ).forEach { (app, label) ->
                         Row(
                             Modifier
@@ -1076,7 +1066,6 @@ private fun EmbeddedLoginWebview(
     onClose: () -> Unit,
     onTraeCallback: (String) -> Unit,
     onWbFinish: () -> Unit,
-    onQoderFinish: () -> Unit,
 ) {
     // 全屏 Dialog 承载登录页：Composable 里普通的 if 层只能盖住页面内容区，
     // 盖不住 Scaffold 的 topBar（用户反馈「进入网页登录后『日志』顶栏还在」）。
@@ -1094,7 +1083,6 @@ private fun EmbeddedLoginWebview(
             onClose = onClose,
             onTraeCallback = onTraeCallback,
             onWbFinish = onWbFinish,
-            onQoderFinish = onQoderFinish,
         )
     }
 }
@@ -1106,14 +1094,13 @@ private fun LoginWebviewContent(
     onClose: () -> Unit,
     onTraeCallback: (String) -> Unit,
     onWbFinish: () -> Unit,
-    onQoderFinish: () -> Unit,
 ) {
     val isTrae = title.startsWith("Trae")
     val isWb = title.startsWith("WorkBuddy")
     val context = RootCtlAppContextHolder.context
     var progress by remember(url) { mutableStateOf(0) }
     var doneLoading by remember(url) { mutableStateOf(false) }
-    // diagnostics for blank pages (Qoder): surface the last failed URL + error
+    // diagnostics for blank pages: surface the last failed URL + error
     var lastError by remember(url) { mutableStateOf("") }
     var currentUrl by remember(url) { mutableStateOf(url) }
 
@@ -1133,7 +1120,7 @@ private fun LoginWebviewContent(
         ) {
             TextButton(text = "关闭", onClick = onClose)
             Text(title, style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            // escape hatch: some auth pages (Qoder 白屏) render fine in a real browser
+            // escape hatch: some auth pages render fine in a real browser
             TextButton(
                 text = "浏览器打开",
                 onClick = {
@@ -1144,11 +1131,8 @@ private fun LoginWebviewContent(
                     }
                 },
             )
-            if (!isTrae) {
-                TextButton(
-                    text = "我已登录",
-                    onClick = { if (isWb) onWbFinish() else onQoderFinish() },
-                )
+            if (isWb) {
+                TextButton(text = "我已登录", onClick = { onWbFinish() })
             }
         }
         if (!doneLoading) {
@@ -1172,8 +1156,8 @@ private fun LoginWebviewContent(
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.databaseEnabled = true
-                // Qoder 白屏对策：授权页前端对 UA 做环境检测，mobile UA 会被判
-                // 「不支持的环境」渲染空白 —— 报桌面 Chrome UA（与桌面版同源）
+                // 授权页前端可能对 UA 做环境检测（mobile UA 被判「不支持的环境」
+                // 渲染空白），统一报桌面 Chrome UA（与桌面版同源）
                 settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                 settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 webViewClient = object : android.webkit.WebViewClient() {

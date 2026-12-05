@@ -31,7 +31,6 @@ pub struct AppConfig {
     /// Per-app switches.
     pub enable_trae: bool,
     pub enable_wb: bool,
-    pub enable_qoder: bool,
     /// "windows" (default — verbatim desktop header set; new JWTs are issued
     /// with device-fingerprint validation that rejects the android trio) or
     /// "android" (mobile escape hatch).
@@ -69,7 +68,6 @@ impl Default for AppConfig {
             backoff_secs: DEFAULT_BACKOFF_SECS,
             enable_trae: true,
             enable_wb: true,
-            enable_qoder: true,
             platform_flavor: "windows".into(),
             header_overrides: HashMap::new(),
             device_map: HashMap::new(),

@@ -21,12 +21,14 @@ use crate::error::CooldownMap;
 
 pub const APP_TRAE: &str = "trae";
 pub const APP_WB: &str = "wb";
-pub const APP_QODER: &str = "qoder";
+/// v0.5.28：Qoder 签到由官方取消（2026-11-19 起体验版不再签发送积分），整个
+/// 产品线已移除。此常量仅用于清理历史数据（accounts.json 里残留的 qoder 账号）。
+pub const LEGACY_APP_QODER: &str = "qoder";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Account {
-    /// App id: trae | wb | qoder.
+    /// App id: trae | wb.
     pub app: String,
     /// Canonical user id (uid from JWT / server info).
     pub user_id: String,
@@ -50,11 +52,6 @@ pub struct Account {
     pub domain: Option<String>,
     pub needs_relogin: bool,
     pub relogin_reason: String,
-    // ── Qoder ──
-    /// QoderCreds serialized (access_token / machine_id / machine_token / …).
-    pub qoder_creds: Option<serde_json::Value>,
-    /// Qoder device profile (stable per-account binding).
-    pub qoder_device_profile: Option<serde_json::Value>,
     // ── shared lifecycle ──
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
@@ -99,7 +96,7 @@ pub struct CreditRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunState {
-    /// Last round per app (trae/wb/qoder).
+    /// Last round per app (trae/wb).
     pub last_rounds: HashMap<String, RoundRecord>,
     /// Rolling credits history (90 days), one record per account per day.
     pub credits_history: Vec<CreditRecord>,
@@ -211,7 +208,15 @@ impl Store {
     }
 
     pub fn accounts(&self) -> AccountsFile {
-        self.read_json::<AccountsFile>("accounts.json").unwrap_or_default()
+        let mut file = self.read_json::<AccountsFile>("accounts.json").unwrap_or_default();
+        // v0.5.28：Qoder 产品线移除——残留的 qoder 账号在首次加载时清掉并回写，
+        // 不留死数据（旧文件里的 qoder_creds 等多余键由 serde 忽略）。
+        let before = file.accounts.len();
+        file.accounts.retain(|a| a.app != LEGACY_APP_QODER);
+        if file.accounts.len() != before {
+            let _ = self.save_accounts(&file);
+        }
+        file
     }
 
     pub fn save_accounts(&self, acc: &AccountsFile) -> Result<(), String> {
@@ -226,6 +231,24 @@ impl Store {
 
     pub fn save_cooldowns(&self, cd: &CooldownMap) -> Result<(), String> {
         self.write_json("cooldowns.json", cd)
+    }
+
+    /// v0.5.28：清除账号冷却（uid = None 清全部），返回清除条数。
+    /// 永久冷却（AuthRejected / SessionDead / NoJwt / BadJwt 落 9_999_999_999）
+    /// 此前没有任何解除入口，账号一旦被判死就永远静默跳过——重登换凭证也救不回来。
+    pub fn clear_cooldowns(&self, uid: Option<&str>) -> Result<usize, String> {
+        let mut cd = self.cooldowns();
+        let before = cd.cooldowns.len();
+        match uid {
+            Some(u) => {
+                cd.cooldowns.remove(u);
+            }
+            None => cd.cooldowns.clear(),
+        }
+        let removed = before - cd.cooldowns.len();
+        cd.updated_at = Some(crate::util::now_iso_local());
+        self.save_cooldowns(&cd)?;
+        Ok(removed)
     }
 
     pub fn state(&self) -> RunState {
@@ -358,6 +381,53 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// v0.5.28：永久冷却（AuthRejected/NoJwt/BadJwt）此前无解除入口——
+    /// 账号一旦被判死就永远静默跳过，重登也救不回来。
+    #[test]
+    fn clear_cooldowns_single_and_all() {
+        let dir = tmpdir();
+        let st = Store::new(&dir);
+        st.ensure_dirs().unwrap();
+        let mut cd = crate::error::CooldownMap::default();
+        for (uid, until) in [("a", 9_999_999_999i64), ("b", 9_999_999_999), ("c", 60)] {
+            cd.cooldowns.insert(
+                uid.to_string(),
+                crate::error::CooldownEntry {
+                    error_type: "AuthRejected".into(),
+                    until,
+                    reason: "x".into(),
+                    error_count: 0,
+                },
+            );
+        }
+        st.save_cooldowns(&cd).unwrap();
+        assert_eq!(st.clear_cooldowns(Some("a")).unwrap(), 1);
+        assert_eq!(st.cooldowns().cooldowns.len(), 2);
+        assert!(!st.cooldowns().cooldowns.contains_key("a"));
+        assert_eq!(st.clear_cooldowns(None).unwrap(), 2);
+        assert!(st.cooldowns().cooldowns.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v0.5.28：Qoder 产品线移除——残留的 qoder 账号在加载时清理并回写。
+    #[test]
+    fn legacy_qoder_accounts_are_purged_on_load() {
+        let dir = tmpdir();
+        let st = Store::new(&dir);
+        st.ensure_dirs().unwrap();
+        let raw = r#"{"accounts":[
+            {"app":"trae","user_id":"t1","name":"T","enabled":true},
+            {"app":"qoder","user_id":"q1","name":"Q","enabled":true,"qoder_creds":{"access_token":"x"}}
+        ]}"#;
+        std::fs::write(dir.join("accounts.json"), raw).unwrap();
+        let file = st.accounts();
+        assert_eq!(file.accounts.len(), 1);
+        assert_eq!(file.accounts[0].app, "trae");
+        // the rewrite persists: a second read has no qoder left either
+        assert_eq!(st.accounts().accounts.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -16,16 +16,14 @@
 //!   trae-refresh <uid>          — force refresh one Trae account
 //!   wb-start <name?>            — WorkBuddy OAuth: state → {state, auth_url}
 //!   wb-poll <state>             — WorkBuddy OAuth: poll once → token if done
-//!   qoder-start [compat]        — Qoder device flow start → {auth_url, poll}
-//!   qoder-poll                  — Qoder device flow poll once
-//!   qoder-wait <timeout_s>      — Qoder device flow poll-to-completion loop
+//!   clear-cooldown [uid|all]    — 清除账号冷却（AuthRejected/NoJwt 等永久冷却也在解除范围内）
 
 use std::io::Write;
 use std::path::PathBuf;
 
 use tc_core::config::AppConfig;
 use tc_core::events::{Event, Sink};
-use tc_core::store::{Account, AccountsFile, Store, APP_QODER, APP_TRAE, APP_WB};
+use tc_core::store::{Account, AccountsFile, Store, APP_TRAE, APP_WB};
 
 const DATA_DIR_ENV: &str = "TRAECLOCK_DATA_DIR";
 const DEFAULT_DATA_DIR: &str = "/data/adb/traeclock";
@@ -61,6 +59,7 @@ fn main() {
         Some("config") => cmd_config(&store, &args[1..]),
         Some("log") => cmd_log(&store, args.get(1)),
         Some("clean-logs") => cmd_clean_logs(&store, args.get(1)),
+        Some("clear-cooldown") => cmd_clear_cooldown(&store, args.get(1).map(String::as_str)),
         Some("checkin-log") => cmd_checkin_log(&store),
         Some("trae-login-url") => cmd_trae_login_url(&store),
         Some("trae-wait") => cmd_trae_wait(args.get(1).map(|s| s.as_str())),
@@ -68,8 +67,6 @@ fn main() {
         Some("trae-refresh") => cmd_trae_refresh(&store, args.get(1).map(String::as_str)),
         Some("wb-start") => cmd_wb_start(&store),
         Some("wb-poll") => cmd_wb_poll(&store, args.get(1).map(String::as_str)),
-        Some("qoder-start") => cmd_qoder_start(args.get(1).and_then(|s| Some(s.as_str()))),
-        Some("qoder-wait") => cmd_qoder_wait(args.get(1).map(|s| s.as_str())),
         Some("daemon-pid") => cmd_daemon_pid(&store),
         _ => {
             print_usage();
@@ -82,7 +79,7 @@ fn main() {
 fn print_usage() {
     eprintln!(
         "usage: traeclockctl <status|accounts|add|remove|enable|disable|run-now|config|log|checkin-log|clean-logs|\
-trae-login-url|trae-callback|trae-refresh|wb-start|wb-poll|qoder-start|qoder-wait|credits|credit-diffs|debug-credits|daemon-pid> [args]"
+trae-login-url|trae-callback|trae-refresh|wb-start|wb-poll|clear-cooldown|credits|credit-diffs|debug-credits|daemon-pid> [args]"
     );
 }
 
@@ -144,11 +141,10 @@ fn cmd_status(store: &Store) -> i32 {
     let state = store.state();
     let now = chrono::Local::now();
     let mut next: Option<serde_json::Value> = None;
-    for app in [APP_TRAE, APP_WB, APP_QODER] {
+    for app in [APP_TRAE, APP_WB] {
         let enabled = match app {
             APP_TRAE => cfg.enable_trae,
-            APP_WB => cfg.enable_wb,
-            _ => cfg.enable_qoder,
+            _ => cfg.enable_wb,
         };
         if !enabled {
             continue;
@@ -186,7 +182,7 @@ fn cmd_status(store: &Store) -> i32 {
 
 fn count_accounts(acc: &AccountsFile) -> serde_json::Value {
     let mut m = serde_json::Map::new();
-    for app in [APP_TRAE, APP_WB, APP_QODER] {
+    for app in [APP_TRAE, APP_WB] {
         let list: Vec<&Account> = acc.accounts.iter().filter(|a| a.app == app).collect();
         m.insert(
             app.to_string(),
@@ -318,10 +314,6 @@ fn merge_account(a: &mut Account, v: &serde_json::Value, app: &str, now: &str) {
             }
             a.needs_relogin = false;
             a.relogin_reason.clear();
-        }
-        APP_QODER => {
-            // whole creds blob stored for Qoder
-            a.qoder_creds = Some(v.clone());
         }
         _ => {}
     }
@@ -520,6 +512,8 @@ fn cmd_trae_refresh(store: &Store, uid: Option<&str>) -> i32 {
                 }
             }
             let _ = store.save_accounts(&file);
+            // v0.5.28：换到新凭证 → 旧冷却的前提（旧 JWT 被拒）已失效，顺手解除
+            let _ = store.clear_cooldowns(Some(uid));
             let _ = store.save_json("trae_identity.json", &identity);
             ok_json(serde_json::json!({ "ok": true, "exp_hours": info.exp_hours }))
         }
@@ -699,106 +693,6 @@ fn cmd_wb_poll(store: &Store, state_id: Option<&str>) -> i32 {
         return err_json(e);
     }
     ok_json(serde_json::json!({ "ok": true, "pending": false, "user_id": uid, "name": nickname }))
-}
-
-// ── Qoder device flow (byte-faithful: local PKCE session, no start endpoint) ─
-
-fn cmd_qoder_start(compat: Option<&str>) -> i32 {
-    // The device flow session is generated LOCALLY (nonce/verifier/machine_id),
-    // exactly like the source: there is no server-side start endpoint.
-    let flow = match compat {
-        Some("compat") => tc_core::qoder::DeviceFlow::new_compat(),
-        _ => tc_core::qoder::DeviceFlow::new(),
-    };
-    // persist the session so a separate qoder-poll/qoder-wait call can resume it
-    if let Err(e) = store_at_data_dir().save_json("qoder_pending_flow.json", &flow) {
-        return err_json(e);
-    }
-    ok_json(serde_json::json!({
-        "ok": true, "auth_url": flow.auth_url, "nonce": flow.nonce,
-    }))
-}
-
-fn cmd_qoder_wait(timeout: Option<&str>) -> i32 {
-    let timeout_s: u64 = timeout.and_then(|s| s.parse().ok()).unwrap_or(180);
-    let store = store_at_data_dir();
-    // resume a persisted session (from qoder-start) or create one now
-    let mut flow: tc_core::qoder::DeviceFlow = store
-        .read_json_opt("qoder_pending_flow.json")
-        .unwrap_or_else(tc_core::qoder::DeviceFlow::new);
-    // automatic compat fallback: if a previous normal-mode attempt hit the
-    // authorization page's 「参数无效」 (caller passes "compat"), switch mode
-    if std::env::args().any(|a| a == "compat") {
-        flow = tc_core::qoder::DeviceFlow::new_compat();
-    }
-    println!(
-        "{}",
-        serde_json::json!({ "ok": true, "stage": "started", "auth_url": flow.auth_url })
-    );
-    let _ = std::io::stdout().flush();
-    let agent = tc_core::http::agent(15);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
-    loop {
-        if std::time::Instant::now() > deadline {
-            return err_json("授权超时".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(tc_core::qoder::POLL_INTERVAL_MS));
-        let (status, body) = tc_core::qoder::device_flow_poll_once(&agent, &flow);
-        match status {
-            // pending: HTTP 404 {"errorCode":"NotFound"} (R-10 capture)
-            404 => continue,
-            200 => {
-                let Some(b) = body else { return err_json("授权响应非 JSON".into()) };
-                let Some((creds, uid)) = tc_core::qoder::parse_poll_success(&b, &flow.nonce) else {
-                    return err_json("授权响应校验失败（nonce 不匹配或缺少令牌字段）".into());
-                };
-                return qoder_store_creds(&store, creds, uid);
-            }
-            400 | 401 | 403 | 410 => {
-                let msg = body
-                    .as_ref()
-                    .and_then(|b| tc_core::envelope::dig(b, &["errorMessage", "error_message", "message"]).and_then(|v| v.as_str()).map(String::from))
-                    .unwrap_or_else(|| format!("授权会话失效（HTTP {status}）"));
-                return err_json(msg);
-            }
-            _ => continue,
-        }
-    }
-}
-
-fn qoder_store_creds(store: &Store, creds: tc_core::qoder::QoderCreds, uid: String) -> i32 {
-    let mut file = store.accounts();
-    let now = tc_core::util::now_iso_local();
-    let profile = tc_core::qoder::DeviceProfile::generate(&uid);
-    let mut creds = creds;
-    if creds.machine_id.is_empty() {
-        creds.machine_id = profile.machine_code.clone();
-    }
-    if let Some(existing) = file
-        .accounts
-        .iter_mut()
-        .find(|a| a.app == APP_QODER && a.user_id == uid)
-    {
-        existing.qoder_creds = Some(creds.to_value());
-        existing.qoder_device_profile = Some(serde_json::to_value(&profile).unwrap_or_default());
-        existing.needs_relogin = false;
-        existing.updated_at = Some(now);
-    } else {
-        file.accounts.push(Account {
-            app: APP_QODER.into(),
-            user_id: uid.clone(),
-            name: if creds.nickname.is_empty() { uid.clone() } else { creds.nickname.clone() },
-            enabled: true,
-            qoder_creds: Some(creds.to_value()),
-            qoder_device_profile: Some(serde_json::to_value(&profile).unwrap_or_default()),
-            created_at: Some(now),
-            ..Default::default()
-        });
-    }
-    if let Err(e) = store.save_accounts(&file) {
-        return err_json(e);
-    }
-    ok_json(serde_json::json!({ "ok": true, "user_id": uid }))
 }
 
 fn store_at_data_dir() -> Store {
@@ -1000,10 +894,14 @@ fn finish_trae_login(store: &Store, callback_url: &str) -> i32 {
     if let Err(e) = store.save_accounts(&file) {
         return err_json(e);
     }
+    // v0.5.28：重新登录成功即解除该账号的旧冷却——永久冷却（AuthRejected/
+    // SessionDead/NoJwt/BadJwt）此前无解除入口，重登换新 JWT 也会被永久跳过。
+    let cleared = store.clear_cooldowns(Some(&uid)).unwrap_or(0);
     ok_json(serde_json::json!({
         "ok": true, "user_id": uid,
         "name": name, "merged": merged,
         "exp_hours": info.exp_hours,
+        "cooldown_cleared": cleared,
     }))
 }
 
@@ -1046,6 +944,21 @@ fn cmd_daemon_pid(store: &Store) -> i32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());
     ok_json(serde_json::json!({ "ok": true, "pid": pid }))
+}
+
+/// v0.5.28：清除账号冷却（不给 uid = 清全部）。
+/// 永久冷却（AuthRejected / SessionDead / NoJwt / BadJwt）此前无任何解除入口，
+/// 账号一旦被判死就永远静默跳过——这里是管理器「解除冷却」按钮的落地命令。
+fn cmd_clear_cooldown(store: &Store, uid: Option<&str>) -> i32 {
+    let uid = uid.map(str::trim).filter(|s| !s.is_empty());
+    match store.clear_cooldowns(uid) {
+        Ok(n) => ok_json(serde_json::json!({
+            "ok": true,
+            "cleared": n,
+            "scope": uid.unwrap_or("all"),
+        })),
+        Err(e) => err_json(e),
+    }
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────

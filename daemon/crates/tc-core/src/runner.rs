@@ -1,4 +1,4 @@
-//! Round orchestration across the three apps: runs each enabled app's round
+//! Round orchestration across the two apps: runs each enabled app's round
 //! against the shared store, recording last_rounds so the scheduler can decide
 //! "ran today".
 //!
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::config::AppConfig;
 use crate::credits;
 use crate::events::{Event, Sink};
-use crate::store::{CreditDiff, RoundRecord, RunState, Store, APP_QODER, APP_TRAE, APP_WB};
+use crate::store::{CreditDiff, RoundRecord, RunState, Store, APP_TRAE, APP_WB};
 
 /// Run one round for every enabled app (used by `run-now` and the daemon).
 pub fn run_all(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
@@ -24,9 +24,6 @@ pub fn run_all(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
     if cfg.enable_wb {
         out.insert(APP_WB.to_string(), run_one(store, cfg, APP_WB, sink).unwrap_or(Value::Null));
     }
-    if cfg.enable_qoder {
-        out.insert(APP_QODER.to_string(), run_one(store, cfg, APP_QODER, sink).unwrap_or(Value::Null));
-    }
     Value::Object(out)
 }
 
@@ -36,7 +33,7 @@ pub fn run_all(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
 pub fn run_one(store: &Store, cfg: &AppConfig, app: &str, sink: &mut dyn Sink) -> Option<Value> {
     // pre/post round balance snapshot per enabled account (credit endpoints)
     let snapshot_accounts = || -> Vec<(crate::store::Account, Option<i64>)> {
-        if !matches!(app, APP_TRAE | APP_WB | APP_QODER) {
+        if !matches!(app, APP_TRAE | APP_WB) {
             return Vec::new();
         }
         let agent = crate::http::agent(30);
@@ -53,7 +50,6 @@ pub fn run_one(store: &Store, cfg: &AppConfig, app: &str, sink: &mut dyn Sink) -
     let v = match app {
         APP_TRAE if cfg.enable_trae => crate::trae::run_round(store, cfg, sink),
         APP_WB if cfg.enable_wb => crate::workbuddy::run_round(store, cfg, sink),
-        APP_QODER if cfg.enable_qoder => crate::qoder::run_round(store, cfg, sink),
         _ => return None,
     };
     let post = snapshot_accounts();
@@ -256,9 +252,9 @@ mod tests {
         let store = Store::new(&dir);
         let done = serde_json::json!({ "ok": 0, "already": 0, "failed": 0, "skipped": 2 });
         assert!(round_accomplished(&done));
-        record_round(&store, APP_QODER, &done);
+        record_round(&store, APP_TRAE, &done);
         let st = store.state();
-        let rec = st.last_rounds.get(APP_QODER).unwrap();
+        let rec = st.last_rounds.get(APP_TRAE).unwrap();
         assert_eq!((rec.skipped, rec.failed), (2, 0));
         // mixed: one skipped, one failed → still a failure day (retry allowed)
         let mixed = serde_json::json!({ "ok": 0, "already": 0, "failed": 1, "skipped": 1 });

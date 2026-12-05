@@ -53,7 +53,7 @@ object RootCtl {
         return CtlResult(res.code, res.out.joinToString("\n"))
     }
 
-    /** Cached long-timeout shell for OAuth helpers (trae-wait / qoder-wait run
+    /** Cached long-timeout shell for OAuth helpers (trae-wait runs
      *  for minutes). libsu's default 60s timeout killed them mid-login.
      *  Reuse one shell — spawning a fresh root shell per call costs ~1s. */
     @Volatile private var longShell: com.topjohnwu.superuser.Shell? = null
@@ -138,5 +138,12 @@ object RootCtl {
 
     fun wbPoll(state: String): CtlResult = call("wb-poll", state)
 
-    fun qoderWait(timeoutSecs: Int): CtlResult = callLong("qoder-wait", timeoutSecs.toString())
+    /** 清除账号冷却（uid=null 清全部）；永久冷却（AuthRejected/NoJwt/BadJwt）
+     *  此前没有任何解除入口，账号被判死后会永远静默跳过。 */
+    fun clearCooldown(uid: String? = null): Int? {
+        val res = if (uid == null) call("clear-cooldown") else call("clear-cooldown", uid)
+        val j = res.json() ?: return null
+        if (j.get("ok")?.asBoolean != true) return null
+        return j.get("cleared")?.asInt ?: 0
+    }
 }

@@ -176,11 +176,30 @@ pub fn refresh_token_once_ex(
     if !ref_tok.is_empty() {
         out.refresh_token = ref_tok;
     }
-    out.expires_at_ms =
-        dig(&body, &["expiresIn"]).and_then(|v| v.as_i64()).map(|e| now_ms + e * 1000);
-    out.refresh_expires_at_ms =
-        dig(&body, &["refreshExpiresIn"]).and_then(|v| v.as_i64()).map(|e| now_ms + e * 1000);
+    // v0.5.28（上游第五/六轮收敛）：expiresIn/refreshExpiresIn 宽容解析——
+    // 负值/0 会算出过去时刻的 exp_ms 覆盖旧有效值（池恒过期、每轮必刷），
+    // 数字串属字段漂移；非法形态返回 None 表示「到期未知」，不覆盖旧值。
+    out.expires_at_ms = dig(&body, &["expiresIn"])
+        .and_then(|v| expires_in_secs(&v))
+        .map(|e| now_ms + e * 1000);
+    out.refresh_expires_at_ms = dig(&body, &["refreshExpiresIn"])
+        .and_then(|v| expires_in_secs(&v))
+        .map(|e| now_ms + e * 1000);
     (Some(out), RefreshFail::NoRefreshToken, None)
+}
+
+/// expiresIn/refreshExpiresIn 秒数宽容解析：数字或数字字符串；仅接受
+/// `0 < s < 10 年`——负值/0 算出过去时刻、异常大值属字段漂移，一律 None。
+pub fn expires_in_secs(v: &Value) -> Option<i64> {
+    const TEN_YEARS_SECS: i64 = 10 * 365 * 24 * 3600;
+    let s = v
+        .as_i64()
+        .or_else(|| v.as_str().and_then(|x| x.trim().parse::<i64>().ok()))?;
+    if s > 0 && s < TEN_YEARS_SECS {
+        Some(s)
+    } else {
+        None
+    }
 }
 
 /// 上游失败详情透传（issue #118）：取 `error` / `error_description` / `message`，
@@ -532,6 +551,18 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
                     };
                     reward = None;
                 }
+                (None, RefreshFail::NoRefreshToken, detail) => {
+                    // v0.5.28（上游 M16 同口径）：refresh_token 缺失/被清属登录态问题，
+                    // 要提示重新登录；此前落到下面的「网络抖动」文案，用户一直等自动重试。
+                    let mut reason = "签到 refresh 失败：缺少 refresh_token".to_string();
+                    if let Some(d) = detail.as_deref() {
+                        reason.push_str(&format!("；上游: {d}"));
+                    }
+                    mark_needs_relogin(store, &mut accounts_file_mut, &aid, &reason);
+                    kind = "fail".into();
+                    message = "登录态失效且缺少 refresh_token，需重新登录".into();
+                    reward = None;
+                }
                 (None, _, _) => {
                     kind = "fail".into();
                     message = "登录态刷新失败（网络），稍后重试".into();
@@ -658,6 +689,19 @@ mod tests {
         assert!(get("X-Client-Platform").is_none());
         let h2 = build_auth_headers(&cfg, &creds, true);
         assert_eq!(h2.iter().find(|(k, _)| k == "X-Client-Platform").unwrap().1, "web");
+    }
+
+    /// v0.5.28（上游第五/六轮收敛）：expiresIn 宽容解析——负值/0 会算出过去
+    /// 时刻覆盖旧有效值，数字串是字段漂移，超 10 年一律当作「到期未知」。
+    #[test]
+    fn expires_in_secs_tolerates_drift() {
+        assert_eq!(expires_in_secs(&json!(3600)), Some(3600));
+        assert_eq!(expires_in_secs(&json!("7200")), Some(7200));
+        assert_eq!(expires_in_secs(&json!(0)), None);
+        assert_eq!(expires_in_secs(&json!(-60)), None);
+        assert_eq!(expires_in_secs(&json!(10 * 365 * 24 * 3600i64)), None);
+        assert_eq!(expires_in_secs(&json!("abc")), None);
+        assert_eq!(expires_in_secs(&json!(null)), None);
     }
 
     #[test]
