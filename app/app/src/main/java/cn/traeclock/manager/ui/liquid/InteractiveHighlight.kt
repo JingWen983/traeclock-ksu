@@ -27,6 +27,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.util.fastCoerceIn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.material.RuntimeShader
+import top.yukonga.miuix.kmp.material.asBrush
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 
 @SuppressLint("NewApi")
@@ -84,12 +86,12 @@ half4 main(float2 coord) {
                 if (shader != null) {
                     shader.apply {
                         setFloatUniform("size", size.width, size.height)
-                        setColorUniform("color", spotColor.toArgb())
+                        setColorUniform("color", spotColor)
                         setFloatUniform("radius", size.minDimension * 1.2f)
                         setFloatUniform("position", spotX, spotY)
                     }
                     drawRect(
-                        ShaderBrush(shader),
+                        shader.asBrush(),
                         blendMode = BlendMode.Plus,
                     )
                 } else {
