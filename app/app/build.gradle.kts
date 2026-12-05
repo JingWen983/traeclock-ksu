@@ -7,6 +7,10 @@ plugins {
 // 版本号唯一来源：仓库根的 VERSION（scripts/bump-version.sh 维护）。
 // gradle 直接从文件派生，所以 APK 的 versionName/versionCode 不会和 VERSION 漂移；
 // 改版本只需跑脚本（它同时同步 daemon/Cargo.toml 与 module/module.prop）。
+// Miuix (HyperOS) 版本：既供依赖用，也注入 BuildConfig 供「关于」页显示技术栈，
+// 避免升级后页面上写着旧版本号。
+val miuixVersion = "0.9.5-rc04"
+
 val appVersionName: String = rootProject.file("../VERSION").readText().trim()
 val appVersionCode: Int = appVersionName.split(".").let { parts ->
     require(parts.size == 3) { "VERSION 必须是 X.Y.Z，实际: $appVersionName" }
@@ -23,6 +27,7 @@ android {
 
     defaultConfig {
         applicationId = "cn.traeclock.manager"
+        buildConfigField("String", "MIUIX_VERSION", "\"$miuixVersion\"")
         minSdk = 26
         targetSdk = 37
         versionCode = appVersionCode
@@ -42,6 +47,8 @@ android {
     }
     buildFeatures {
         compose = true
+        // 技术栈版本要能显示在「关于」页，且不能手写死（否则升级就漂移）
+        buildConfig = true
     }
 }
 
@@ -66,7 +73,6 @@ dependencies {
     // Miuix (HyperOS design) — replaces the Material chrome layer (0.9.5 RC)
     // 0.9.5-rc03 起 miuix-icons 被移除，图标改为可变符号库 miuix-icons-symbol
     // （MiuixIcons.Symbol.* + top.yukonga.miuix.kmp.symbol.Symbol 渲染）。
-    val miuixVersion = "0.9.5-rc04"
     implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuixVersion")
     implementation("top.yukonga.miuix.kmp:miuix-preference-android:$miuixVersion")
     // HyperNavBar-style chrome: variable symbol icons + blur + Haze progressive top bar

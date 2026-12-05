@@ -30,6 +30,8 @@
 - **WorkBuddy / CodeBuddy**（codebuddy.cn）：双域名探测、已签容错、401 刷新一次重试、上游失败详情（error/error_description）透传、奖励宽容解析 + 余额差值兜底、机器/会话双指纹、扫码 OAuth（copilot.tencent.com state 流）
 - **豆包**：桌面端 cookie 解密功能**不可移植**，未包含。
 
+> **v0.5.30**：「关于」页的技术栈版本改为从构建期同步（`BuildConfig.MIUIX_VERSION`），不再手写死 `Miuix 0.9.4` 这类字面量——以后升 Miuix 不会再出现显示与实际依赖不一致。
+>
 > **v0.5.29**：管理器 App 升级到 Miuix（HyperOS Compose）**0.9.5-rc04**——Kotlin/CMP 基线抬到 2.5.0 / 1.13.0；图标库换成 `miuix-icons-symbol`（`MiuixIcons.Symbol.*`）；`RuntimeShader`/`isRuntimeShaderSupported`/`asBrush` 等渲染原语迁到 `miuix-material`；旧 `blur.highlight`（BloomStroke/LightSource/LightPosition）整体下线，底部液体玻璃栏的描边光改用 `EdgeStrokes.MiddleLight` + `Modifier.edgeStroke`；`Backdrop.drawBackdrop` 的 `downscaleFactor` 由 `Int` 改为 `Float`。守护进程与签到逻辑无改动。
 >
 > **v0.5.28**：Qoder 签到由官方取消（2026-11-19 起体验版不再签发送积分），该产品线已整体移除；同时移植上游 3.9.9 的 Trae「JWT 损坏归永久失败」与 WB `expiresIn` 宽容解析，并给账号加了「解除冷却」（此前永久冷却无任何解除入口）。

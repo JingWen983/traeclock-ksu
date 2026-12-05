@@ -191,7 +191,7 @@ fun AboutPage() {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                         InfoLine("管理器版本", "$versionName ($versionCode)")
                         InfoLine("模块版本", moduleVersion ?: "未检测到")
-                        InfoLine("技术栈", "Miuix 0.9.4 · Compose · Haze · libsu")
+                        InfoLine("技术栈", "Miuix ${BuildConfig.MIUIX_VERSION} · Compose · Haze · libsu")
                         InfoLine("数据位置", "/data/adb/traeclock（仅 root 可读）")
                     }
                 }
