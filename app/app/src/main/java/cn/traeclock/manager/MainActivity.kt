@@ -34,13 +34,15 @@ import cn.traeclock.manager.ui.liquid.LiquidGlassNavigationBarItem
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Add
-import top.yukonga.miuix.kmp.icon.extended.Back
-import top.yukonga.miuix.kmp.icon.extended.Contacts
-import top.yukonga.miuix.kmp.icon.extended.Home
-import top.yukonga.miuix.kmp.icon.extended.Notes
-import top.yukonga.miuix.kmp.icon.extended.Refresh
-import top.yukonga.miuix.kmp.icon.extended.Settings
+import top.yukonga.miuix.kmp.icon.symbol.Add
+import top.yukonga.miuix.kmp.icon.symbol.Back
+import top.yukonga.miuix.kmp.icon.symbol.Contacts
+import top.yukonga.miuix.kmp.icon.symbol.HomeScreen
+import top.yukonga.miuix.kmp.icon.symbol.Notes
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.Settings
+import top.yukonga.miuix.kmp.symbol.Symbol
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -113,20 +115,20 @@ fun pagePadding(base: PaddingValues): PaddingValues {
 }
 
 
-/** FAB icon with a fake-bold pass: the miuix extended glyphs are hairline
- *  fills that look thin on a primary-colored FAB; two sub-pixel offset
+/** FAB icon with a fake-bold pass: variable symbol glyphs are hairline
+ *  strokes that look thin on a primary-colored FAB; two sub-pixel offset
  *  copies visually thicken the strokes. */
 @Composable
-private fun FabIcon(imageVector: androidx.compose.ui.graphics.vector.ImageVector, contentDescription: String) {
+private fun FabIcon(symbol: VariableSymbol, contentDescription: String) {
     Box {
-        Icon(
-            imageVector = imageVector,
+        Symbol(
+            symbol = symbol,
             contentDescription = null,
             tint = MiuixTheme.colorScheme.onPrimary,
             modifier = Modifier.offset(x = 0.5.dp, y = 0.5.dp),
         )
-        Icon(
-            imageVector = imageVector,
+        Symbol(
+            symbol = symbol,
             contentDescription = contentDescription,
             tint = MiuixTheme.colorScheme.onPrimary,
         )
@@ -165,10 +167,10 @@ fun TraeClockApp() {
         androidx.activity.compose.BackHandler(enabled = showAbout) { showAbout = false }
         val tabs = listOf("主页", "账号", "日志", "设置")
         val icons = listOf(
-            MiuixIcons.Home,
-            MiuixIcons.Contacts,
-            MiuixIcons.Notes,
-            MiuixIcons.Settings,
+            MiuixIcons.Symbol.HomeScreen,
+            MiuixIcons.Symbol.Contacts,
+            MiuixIcons.Symbol.Notes,
+            MiuixIcons.Symbol.Settings,
         )
 
         // Haze progressive top-bar blur (HyperNavBar TopBarBlurConfig values).
@@ -237,8 +239,8 @@ fun TraeClockApp() {
                                 color = barColor,
                                 navigationIcon = {
                                     IconButton(onClick = { showAbout = false }) {
-                                        Icon(
-                                            imageVector = MiuixIcons.Back,
+                                        Symbol(
+                                            symbol = MiuixIcons.Symbol.Back,
                                             contentDescription = "返回",
                                             tint = MiuixTheme.colorScheme.onBackground,
                                         )
@@ -299,7 +301,7 @@ fun TraeClockApp() {
 @Composable
 private fun LiquidGlassBottomBar(
     tabs: List<String>,
-    icons: List<androidx.compose.ui.graphics.vector.ImageVector>,
+    icons: List<top.yukonga.miuix.kmp.symbol.VariableSymbol>,
     selected: Int,
     onSelect: (Int) -> Unit,
     backdrop: top.yukonga.miuix.kmp.blur.Backdrop,
@@ -338,7 +340,7 @@ private fun LiquidGlassBottomBar(
                         onClick = { activateTab(index) },
                         modifier = Modifier.defaultMinSize(minWidth = 76.dp),
                     ) {
-                        Icon(imageVector = icons[index], contentDescription = label)
+                        Symbol(symbol = icons[index], contentDescription = label)
                         Text(
                             text = label,
                             style = MiuixTheme.textStyles.footnote2,
@@ -999,7 +1001,7 @@ fun AccountsPage() {
                     .align(Alignment.BottomEnd)
                     .padding(end = 28.dp, bottom = LocalBottomBarSpace.current + 12.dp),
             ) {
-                FabIcon(MiuixIcons.Add, "添加账号")
+                FabIcon(MiuixIcons.Symbol.Add, "添加账号")
             }
 
             // account-type picker sheet (window-level: OverlayBottomSheet crashed
@@ -1379,7 +1381,7 @@ fun LogPage() {
                     .align(Alignment.BottomEnd)
                     .padding(end = 28.dp, bottom = LocalBottomBarSpace.current + 12.dp),
             ) {
-                FabIcon(MiuixIcons.Refresh, "刷新日志")
+                FabIcon(MiuixIcons.Symbol.Refresh, "刷新日志")
             }
         }
     }

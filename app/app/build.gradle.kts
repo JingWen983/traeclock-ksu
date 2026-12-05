@@ -46,28 +46,34 @@ android {
 }
 
 dependencies {
-    // miuix 0.9.4's Window/Overlay popups use androidx.navigationevent's
-    // NavigationBackHandler, whose dispatcher owner is installed by
-    // ComponentActivity >= 1.13 (older 1.9.2 left it unset → sheet open crashed
-    // with "No NavigationEventDispatcher was provided")
+    // miuix 的 Window/Overlay 弹层走 androidx.navigationevent 的
+    // NavigationBackHandler，其 dispatcher owner 由 ComponentActivity >= 1.13 安装
+    // （旧 1.9.2 未安装 → 打开 sheet 崩 "No NavigationEventDispatcher was provided"）。
+    // navigationevent 版本跟随 miuix 0.9.5-rc04 的 POM（1.2.0），低版本会缺新 API。
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.activity:activity-ktx:1.13.0")
-    implementation("androidx.navigationevent:navigationevent-compose:1.1.2")
+    implementation("androidx.navigationevent:navigationevent-compose:1.2.0")
     // pinned (no BOM): backdrop 1.0.6 is compiled against compose-ui 1.10.3 and
     // needs a runtime >= that; the old BOM 2024.09.02 pinned ui 1.7.x which
     // broke its GraphicsLayer-based backdrop sampling
-    val composeVersion = "1.12.1"
+    // Compose Multiplatform 1.13.0（miuix 0.9.5-rc04 的编译基线）对应 androidx compose 1.13.0
+    val composeVersion = "1.13.0"
     implementation("androidx.compose.ui:ui:$composeVersion")
     implementation("androidx.compose.ui:ui-tooling-preview:$composeVersion")
     implementation("androidx.compose.foundation:foundation:$composeVersion")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("androidx.core:core-ktx:1.13.1")
-    // Miuix (HyperOS design) — replaces the Material chrome layer (stable 0.9.4)
-    implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.4")
-    implementation("top.yukonga.miuix.kmp:miuix-preference-android:0.9.4")
-    // HyperNavBar-style chrome: extended icons + blur + Haze progressive top bar
-    implementation("top.yukonga.miuix.kmp:miuix-icons-android:0.9.4")
-    implementation("top.yukonga.miuix.kmp:miuix-blur-android:0.9.4")
+    // Miuix (HyperOS design) — replaces the Material chrome layer (0.9.5 RC)
+    // 0.9.5-rc03 起 miuix-icons 被移除，图标改为可变符号库 miuix-icons-symbol
+    // （MiuixIcons.Symbol.* + top.yukonga.miuix.kmp.symbol.Symbol 渲染）。
+    val miuixVersion = "0.9.5-rc04"
+    implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuixVersion")
+    implementation("top.yukonga.miuix.kmp:miuix-preference-android:$miuixVersion")
+    // HyperNavBar-style chrome: variable symbol icons + blur + Haze progressive top bar
+    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:$miuixVersion")
+    implementation("top.yukonga.miuix.kmp:miuix-blur-android:$miuixVersion")
+    // 0.9.5 起 RuntimeShader / isRuntimeShaderSupported / EdgeStroke 等渲染原语在 material
+    implementation("top.yukonga.miuix.kmp:miuix-material-android:$miuixVersion")
     implementation("dev.chrisbanes.haze:haze:1.7.3")
     implementation("com.github.topjohnwu.libsu:core:5.2.2")
     implementation("com.github.topjohnwu.libsu:service:5.2.2")
