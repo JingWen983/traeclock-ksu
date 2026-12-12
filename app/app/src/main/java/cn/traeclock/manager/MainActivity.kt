@@ -19,11 +19,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.shape.CircleShape
 import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.GlassNavigationBar
-import top.yukonga.miuix.kmp.glass.GlassNavigationBarDefaults
 import top.yukonga.miuix.kmp.glass.GlassNavigationItem
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.captionBar
 import androidx.compose.foundation.layout.navigationBars
 import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.blur.layerBackdrop
@@ -40,6 +40,7 @@ import top.yukonga.miuix.kmp.symbol.Symbol
 import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -55,6 +56,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -201,8 +203,20 @@ fun TraeClockApp() {
         // 底栏 footprint：胶囊高度 + 外边距 + 系统导航条 inset（FAB / 页面底部据此让位）
         // 底栏：悬浮胶囊（横向留边，不再贴边拉满）+ 高度收到 52dp（25dp 图标 + 11sp 标签仍放得下）
         val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val navHeight = 52.dp
-        val barSpace = navHeight + 12.dp + navInset
+        val captionInset = WindowInsets.captionBar.asPaddingValues().calculateBottomPadding()
+        // 高度按库的实际排版算：内容 = 内边距 6dp×2 + 图标 25dp + 标签行高。
+        // 库在 fontScale >= 1.6 时把标签从 11sp 切成 16sp（GlassNavigationBar.kt:265），
+        // 高度必须跟着放大，否则大字模式标签会被裁掉。
+        val navHeight = if (LocalDensity.current.fontScale >= 1.6f) 68.dp else 52.dp
+        // 库还会在胶囊下方自己补一段系统条间距，映射见 GlassNavigationBar.kt:337-342。
+        // 页面让位必须复算同一套值，否则最后一张卡会被悬浮胶囊压住。
+        val systemBottom = maxOf(navInset, captionInset)
+        val barBottomPad = when {
+            systemBottom <= 16.dp -> 20.dp
+            systemBottom >= 28.dp -> systemBottom
+            else -> 12.dp + systemBottom
+        }
+        val barSpace = navHeight + barBottomPad + 8.dp
 
         Box(Modifier.fillMaxSize().background(appBackground)) {
             top.yukonga.miuix.kmp.basic.Scaffold(
