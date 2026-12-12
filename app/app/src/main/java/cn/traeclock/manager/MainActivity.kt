@@ -1326,7 +1326,7 @@ private fun LoginWebviewContent(
                         error: android.webkit.WebResourceError,
                     ) {
                         if (request.isForMainFrame) {
-                            lastError = error.description + " (code=" + error.errorCode + ") — " + currentUrl
+                            lastError = "${error.description} (code=${error.errorCode}) — $currentUrl"
                         }
                     }
 
