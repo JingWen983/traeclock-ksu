@@ -790,6 +790,9 @@ fun AccountsPage() {
         var wbState by remember { mutableStateOf<String?>(null) }
         var wbUrl by remember { mutableStateOf<String?>(null) }
         var showAddSheet by remember { mutableStateOf(false) }
+        // 浏览器授权路径：应用自己监听 127.0.0.1:17388 接 Trae 的回调（WebView 白屏时的主路径）
+        var catcher by remember { mutableStateOf<TraeLoginCatcher?>(null) }
+        androidx.compose.runtime.DisposableEffect(Unit) { onDispose { catcher?.stop() } }
 
         fun refresh() = scope.launch {
             withContext(Dispatchers.IO) {
@@ -801,6 +804,28 @@ fun AccountsPage() {
         fun closeFlow() {
             activeFlow = null; traeUrl = null; wbState = null; wbUrl = null
         }
+
+        // WebView 拦截到的回调 与 本机监听收到的回调 走同一条收尾路径
+        fun finishTraeLogin(cbUrl: String) {
+            scope.launch {
+                val r = withContext(Dispatchers.IO) { RootCtl.traeCallback(cbUrl) }
+                val j = r.json()
+                result = when {
+                    j?.get("ok")?.asBoolean == true ->
+                        "✅ Trae 登录成功：${j?.get("name")?.asString ?: j?.get("user_id")?.asString}"
+                    else -> "❌ ${j?.get("error")?.asString ?: r.stdout.take(160)}"
+                }
+                catcher?.stop(); catcher = null
+                closeFlow()
+                refresh()
+            }
+        }
+
+        fun openUrlInBrowser(url: String): Boolean = runCatching {
+            val i = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            RootCtlAppContextHolder.context.startActivity(i)
+        }.isSuccess
 
         // start the chosen flow after the account-type picker
         fun startFlow(app: String) {
@@ -831,6 +856,78 @@ fun AccountsPage() {
             }
         }
 
+        // 浏览器授权：WebView 渲染 www.trae.cn/authorization 会白屏（React SPA + 风控 SDK，
+        // 桌面 UA/WebView 环境下不出内容），而系统浏览器一切正常。所以这条路改为：
+        // 起本机 17388 监听 → 系统浏览器打开授权页 → 浏览器重定向回 127.0.0.1:17388 时由监听接住。
+        // url != null 时复用 WebView 已经生成的授权链接（避免两套 state 打架）。
+        fun startBrowserFlow(url: String? = null) {
+            catcher?.stop()
+            val c = TraeLoginCatcher(
+                onCallback = { cb -> finishTraeLogin(cb) },
+                onError = { msg ->
+                    result = "❌ 本机回调监听失败（端口 17388 被占用？$msg）"
+                    activeFlow = null
+                },
+            )
+            c.start()
+            catcher = c
+            fun open(u: String) {
+                traeUrl = u
+                if (openUrlInBrowser(u)) {
+                    activeFlow = "trae-browser"
+                } else {
+                    c.stop(); catcher = null
+                    result = "❌ 打不开浏览器"
+                }
+            }
+            if (url != null) { open(url); return }
+            scope.launch {
+                val j = withContext(Dispatchers.IO) { RootCtl.traeLoginUrl() }
+                val u = j?.get("url")?.asString
+                if (u == null) {
+                    c.stop(); catcher = null
+                    result = "❌ 生成授权链接失败"
+                    return@launch
+                }
+                open(u)
+            }
+        }
+
+        // 浏览器授权进行中：应用自己等回调，这里只给状态 + 重开浏览器的入口
+        if (activeFlow == "trae-browser") {
+            WindowDialog(
+                show = true,
+                title = "浏览器授权",
+                onDismissRequest = { catcher?.stop(); catcher = null; closeFlow() },
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(
+                        "已在浏览器打开 Trae 授权页。登录完成后浏览器会跳回本机，这里随即显示结果。",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    Text(
+                        "浏览器没自动打开的话，点下面按钮重试；授权页里若提示跳转失败，属正常，回到这里等结果即可。",
+                        style = MiuixTheme.textStyles.footnote2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(bottom = 12.dp),
+                    )
+                    TextButton(
+                        text = "重新打开浏览器",
+                        onClick = { traeUrl?.let { openUrlInBrowser(it) } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextButton(
+                        text = "取消",
+                        onClick = { catcher?.stop(); catcher = null; closeFlow() },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            return@StatusGate
+        }
+
         // Full-screen login webview (same behavior as the removed tab)
         if (activeFlow != null) {
             EmbeddedLoginWebview(
@@ -840,19 +937,9 @@ fun AccountsPage() {
                     else -> "WorkBuddy 登录"
                 },
                 onClose = { closeFlow() },
-                onTraeCallback = { cbUrl ->
-                    scope.launch {
-                        val r = withContext(Dispatchers.IO) { RootCtl.traeCallback(cbUrl) }
-                        val j = r.json()
-                        result = when {
-                            j?.get("ok")?.asBoolean == true ->
-                                "✅ Trae 登录成功：${j?.get("name")?.asString ?: j?.get("user_id")?.asString}"
-                            else -> "❌ ${j?.get("error")?.asString ?: r.stdout.take(160)}"
-                        }
-                        closeFlow()
-                        refresh()
-                    }
-                },
+                onTraeCallback = { cbUrl -> finishTraeLogin(cbUrl) },
+                // WebView 白屏时的退路：起本机监听 + 交给系统浏览器，回调由监听接住
+                onOpenInBrowser = { u -> startBrowserFlow(u) },
                 onWbFinish = {
                     scope.launch {
                         val st = wbState
@@ -1032,10 +1119,13 @@ fun AccountsPage() {
                     // compact platform rows: name only, whole row tappable,
                     // light background hints the row is selectable
                     val rowBg = MiuixTheme.colorScheme.surfaceContainer
+                    // Trae 给两条路：应用内 WebView（旧路径，可能白屏）与浏览器授权（白屏时的可靠路径，
+                    // 由应用自己在 127.0.0.1:17388 接回调）。WorkBuddy 走扫码/轮询，不受影响。
                     listOf(
-                        Apps.TRAE to "Trae",
-                        Apps.WB to "WorkBuddy",
-                    ).forEach { (app, label) ->
+                        Triple("Trae", "应用内登录") { startFlow(Apps.TRAE) },
+                        Triple("Trae", "浏览器授权（应用内白屏时用这个）") { startBrowserFlow() },
+                        Triple("WorkBuddy", "扫码 / 网页登录") { startFlow(Apps.WB) },
+                    ).forEach { (label, hint, action) ->
                         Row(
                             Modifier
                                 .fillMaxWidth()
@@ -1044,13 +1134,20 @@ fun AccountsPage() {
                                 .background(rowBg)
                                 .clickable {
                                     showAddSheet = false
-                                    startFlow(app)
+                                    action()
                                 }
                                 .padding(horizontal = 20.dp, vertical = 16.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(label, style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
+                            Column {
+                                Text(label, style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
+                                Text(
+                                    hint,
+                                    style = MiuixTheme.textStyles.footnote2,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
+                            }
                             Text("添加 ›", style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                         }
                     }
@@ -1077,6 +1174,7 @@ private fun EmbeddedLoginWebview(
     title: String,
     onClose: () -> Unit,
     onTraeCallback: (String) -> Unit,
+    onOpenInBrowser: (String) -> Unit,
     onWbFinish: () -> Unit,
 ) {
     // 全屏 Dialog 承载登录页：Composable 里普通的 if 层只能盖住页面内容区，
@@ -1135,13 +1233,8 @@ private fun LoginWebviewContent(
             // escape hatch: some auth pages render fine in a real browser
             TextButton(
                 text = "浏览器打开",
-                onClick = {
-                    runCatching {
-                        val i = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(currentUrl))
-                        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        androidx.core.content.ContextCompat.startActivity(context, i, null)
-                    }
-                },
+                // 交给系统浏览器，并在应用侧起 17388 监听把回调接住（WebView 白屏时的出路）
+                onClick = { onOpenInBrowser(currentUrl) },
             )
             if (isWb) {
                 TextButton(text = "我已登录", onClick = { onWbFinish() })
@@ -1172,6 +1265,10 @@ private fun LoginWebviewContent(
                 // 渲染空白），统一报桌面 Chrome UA（与桌面版同源）
                 settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                 settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                // 授权页可能用 window.open / target=_blank 开登录窗口；WebView 默认不建窗，
+                // 主框架就停在空白页（这是「白屏但浏览器正常」的另一个常见成因）。
+                settings.setSupportMultipleWindows(true)
+                settings.javaScriptCanOpenWindowsAutomatically = true
                 webViewClient = object : android.webkit.WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: android.webkit.WebView,
@@ -1199,6 +1296,17 @@ private fun LoginWebviewContent(
                         currentUrl = u.toString()
                         return false
                     }
+                    override fun onReceivedHttpError(
+                        view: android.webkit.WebView,
+                        request: android.webkit.WebResourceRequest,
+                        errorResponse: android.webkit.WebResourceResponse,
+                    ) {
+                        // 主框架 4xx/5xx 也是白屏来源（风控拒绝时常见）
+                        if (request.isForMainFrame) {
+                            lastError = "HTTP ${errorResponse.statusCode} — ${request.url}"
+                        }
+                    }
+
                     override fun onReceivedError(
                         view: android.webkit.WebView,
                         request: android.webkit.WebResourceRequest,
@@ -1221,6 +1329,31 @@ private fun LoginWebviewContent(
                 webChromeClient = object : android.webkit.WebChromeClient() {
                     override fun onProgressChanged(view: android.webkit.WebView?, newProgress: Int) {
                         progress = newProgress
+                    }
+
+                    override fun onCreateWindow(
+                        view: android.webkit.WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: android.os.Message?,
+                    ): Boolean {
+                        // 直接把 transport 指回当前 WebView 会递归；用一个一次性隐藏 WebView
+                        // 接住新窗口的首个 URL，再交给主 WebView 导航。
+                        val opener = view ?: return false
+                        val bridge = android.webkit.WebView(opener.context)
+                        bridge.webViewClient = object : android.webkit.WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                v: android.webkit.WebView,
+                                r: android.webkit.WebResourceRequest,
+                            ): Boolean {
+                                opener.loadUrl(r.url.toString())
+                                v.destroy()
+                                return true
+                            }
+                        }
+                        (resultMsg?.obj as? android.webkit.WebView.WebViewTransport)?.webView = bridge
+                        resultMsg?.sendToTarget()
+                        return true
                     }
                 }
                 loadUrl(url)

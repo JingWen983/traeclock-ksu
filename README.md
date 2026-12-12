@@ -30,6 +30,8 @@
 - **WorkBuddy / CodeBuddy**（codebuddy.cn）：双域名探测、已签容错、401 刷新一次重试、上游失败详情（error/error_description）透传、奖励宽容解析 + 余额差值兜底、机器/会话双指纹、扫码 OAuth（copilot.tencent.com state 流）
 - **豆包**：桌面端 cookie 解密功能**不可移植**，未包含。
 
+> **v0.5.32**：修复「Trae 登录页在应用内 WebView 白屏」——授权页是 React SPA（脚本走 `lf-cdn.trae.com.cn`）且挂了字节风控 SDK，WebView 里常不出内容，而系统浏览器正常。现在 `添加账号` 多了 **Trae · 浏览器授权** 一行：应用自己在 `127.0.0.1:17388` 起一次性监听接住浏览器重定向（`/authorize?code=…`），再交给 `traeclockctl trae-callback`；WebView 路径同时补上 `window.open` 建窗转发与主框架 4xx/5xx 诊断，「浏览器打开」按钮也改为走同一条监听路径。
+>
 > **v0.5.31**：配色改成**莫奈取色**（`ColorSchemeMode.MonetSystem`，Android 12+ 从系统壁纸派生主题色、13+ 读 theme overlay 的种子色，低于 12 回落默认调色板），页面/卡片底色全部取自 palette，不再写死 hex；底部玻璃栏的描边预设改为 `GlassEdgeStrokes.forTheme(isDark)`（深色用暗描边），滑动指示器补回按压缩放时的描边光；「关于」页技术栈显示 `Miuix 0.9.5`（去掉 `-rc04` 后缀，版本仍来自 `BuildConfig`）。
 >
 > **v0.5.30**：「关于」页的技术栈版本改为从构建期同步（`BuildConfig.MIUIX_VERSION`），不再手写死 `Miuix 0.9.4` 这类字面量——以后升 Miuix 不会再出现显示与实际依赖不一致。
