@@ -1087,7 +1087,7 @@ fun AccountsPage() {
                         Triple("Trae", "应用内登录") { startFlow(Apps.TRAE) },
                         Triple("Trae", "浏览器授权（应用内白屏时用这个）") { startBrowserFlow() },
                         Triple("Trae", "粘贴 JWT 登录（不经过网页）") { showJwtDialog = true },
-                        Triple("Trae", "从本机 Trae 应用导入（免网页）") {
+                        Triple("Trae", "从本机 Trae 客户端导入（先读凭证文件，读不到再读运行中进程内存）") {
                             result = "正在扫描本机 Trae 客户端数据…"
                             scope.launch {
                                 val res = withContext(Dispatchers.IO) { RootCtl.traeImportLocal() }
@@ -1096,7 +1096,9 @@ fun AccountsPage() {
                                     refresh()
                                     val uid = obj["user_id"]?.asString ?: "?"
                                     val src = obj["source"]?.asString?.substringAfterLast('/') ?: "-"
-                                    "✅ 已从本机 Trae 客户端导入：$uid（凭证文件 $src）"
+                                    val via = obj["via"]?.asString ?: "files"
+                                    val how = if (via == "proc") "运行中进程内存" else "凭证文件 $src"
+                                    "✅ 已从本机 Trae 客户端导入：$uid（来源：$how）"
                                 } else {
                                     "⚠️ " + (obj?.get("error")?.asString ?: res.stdout.takeLast(200))
                                 }

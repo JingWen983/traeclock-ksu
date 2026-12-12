@@ -27,7 +27,11 @@ pub fn scan_roots(roots: &[PathBuf], max_bytes: u64) -> Vec<TokenHit> {
     for root in roots {
         scan_dir(root, max_bytes, &mut hits, 0);
     }
-    // 去重（同一 token 可能在多个文件里出现）
+    dedupe_sorted(hits)
+}
+
+/// 去重（同一 token 可能在多个文件/内存块里出现）并按剩余有效期降序。
+pub fn dedupe_sorted(mut hits: Vec<TokenHit>) -> Vec<TokenHit> {
     hits.sort_by(|a, b| b.jwt.cmp(&a.jwt));
     hits.dedup_by(|a, b| a.jwt == b.jwt);
     // 剩余时间长的优先；无 exp 的排最后

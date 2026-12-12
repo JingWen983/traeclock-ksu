@@ -30,6 +30,8 @@
 - **WorkBuddy / CodeBuddy**（codebuddy.cn）：双域名探测、已签容错、401 刷新一次重试、上游失败详情（error/error_description）透传、奖励宽容解析 + 余额差值兜底、机器/会话双指纹、扫码 OAuth（copilot.tencent.com state 流）
 - **豆包**：桌面端 cookie 解密功能**不可移植**，未包含。
 
+> **v0.5.43**：**登录凭证改「两级取」——磁盘读不到就读运行中进程内存**（参考 [Buddy2api 的 `wb_atrest.py`](https://github.com/wicm84266964/Buddy2api/blob/HEAD/wb_atrest.py)：桌面客户端把 token 换成 `$wbEncrypted` 信封后，明文只剩在运行中的进程里，它是 `OpenProcess`+`VirtualQueryEx` 从内存回收密钥）。Android 上 root 能直读 `/proc/<pid>/mem`，所以连「先找密钥再解密」都省了：新增 `tc-core::proc_import`——遍历 `/proc/*/cmdline` 命中 trae 的进程（排除本模块 manager 包），解析 `maps` 只读可读的匿名/堆段（跳过 `.so`、`[vvar]` 等），1 MiB 分块 + 8 KiB 重叠扫 `eyJ…` JWT，单进程默认上限 96 MiB，结果按 token 去重、按剩余有效期排序。`trae-import-local` 现在**先扫文件、扫不到自动回退内存**，JSON 里多 `via: files|proc` 与 `mem_pids_matched/mem_regions/mem_bytes` 便于真机排查；`TRAECLOCK_PROC_ROOT` 可指向假 proc 树自测。
+>
 > **v0.5.42**：**底栏两处按库的真实排版对齐**（v0.5.41 留下的两个边界问题）。① 大字模式：库在 `fontScale >= 1.6` 时把标签从 11sp 切成 16sp（`GlassNavigationBar.kt:265`），固定 52dp 会把标签裁掉 —— 现在按字体缩放自动取 **52dp / 68dp**。② 页面让位：库自己会在胶囊下方补一段系统条间距（映射 `≤16dp→20dp`、`≥28dp→原值`、否则 `12dp+值`，见 `GlassNavigationBar.kt:337-342`），`barSpace` 现在复算同一套映射（之前固定 `52+12`，手势导航下比实际 footprint 少 8dp，最后一张卡会被悬浮胶囊压住）。
 >
 > **v0.5.41**：**底栏收短 + 全局动效**。底栏从 54dp 贴边胶囊改成 52dp **悬浮胶囊**（左右各 14dp 留边，不再拉满整屏宽），`barSpace` 从 `54+16` 降到 `52+12`，页面底部让位随之收紧。动效：① 页面切换 `AnimatedContent`——淡入 + 26 分之一的轻微上浮（前进从下、返回从上，220/260/140ms），关于页与返回手势同一条曲线；② 首页积分数字 `animateFloatAsState` 650ms 滚动，刷新后不再硬跳；③ 登录/导入结果卡片 `AnimatedVisibility` + `expandVertically/shrinkVertically`，出现和清除都不再让顶部内容瞬移；④ 账号卡片与日志行 `animateItem()`，新增/删除/筛选切换时平滑推移。底栏自身的指示器弹簧、按压透明度仍由 miuix-glass 提供。

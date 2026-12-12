@@ -15,6 +15,7 @@ pub mod error;
 pub mod http;
 pub mod events;
 pub mod token_import;
+pub mod proc_import;
 
 pub mod trae;
 pub mod trae_oauth;

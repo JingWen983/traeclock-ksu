@@ -315,34 +315,58 @@ fn cmd_trae_import_local(store: &Store, args: &[String]) -> i32 {
         .collect();
     let used_default_roots = explicit.is_empty();
     let roots = if used_default_roots { default_app_roots() } else { explicit };
-    if roots.is_empty() {
-        return err_json(
-            "没找到本机 Trae 客户端的应用目录（/data/data/*trae*、/sdcard/Android/data/*trae*）。\
-             确认已安装并登录过 Trae 客户端，或改用「粘贴 JWT」登录。"
-                .into(),
+    // 第一梯队：磁盘上的应用数据（明文 / 可读的 prefs·db）
+    let mut hits = if roots.is_empty() {
+        Vec::new()
+    } else {
+        tc_core::token_import::scan_roots(&roots, tc_core::token_import::DEFAULT_MAX_FILE_BYTES)
+    };
+    let mut via = "files";
+    // 第二梯队（参考 Buddy2api 的 wb_atrest.py）：客户端把凭证加密落盘时，磁盘上只剩
+    // `$wbEncrypted` 之类信封，明文只在运行中的进程内存里 —— root 直接读 /proc/<pid>/mem。
+    let mut mem_stats: Option<tc_core::proc_import::ScanStats> = None;
+    if hits.is_empty() {
+        let matchers = vec!["trae".to_string()];
+        let (mem_hits, stats) = tc_core::proc_import::scan_running_apps(
+            &matchers,
+            tc_core::proc_import::DEFAULT_MAX_BYTES,
         );
+        mem_stats = Some(stats);
+        if !mem_hits.is_empty() {
+            hits = mem_hits;
+            via = "proc";
+        }
     }
-    let hits = tc_core::token_import::scan_roots(
-        &roots,
-        tc_core::token_import::DEFAULT_MAX_FILE_BYTES,
-    );
     let Some(best) = hits.first() else {
+        let scanned = mem_stats.unwrap_or_default();
         return err_json(format!(
-            "扫了 {} 个应用目录，没找到可用的 Trae JWT（客户端可能没登录过，或凭证被加密）",
-            roots.len()
+            "没找到可用的 Trae JWT：应用目录 {} 个、进程内存匹配 {} 个进程 / 读 {} 个区域 / {} KiB。\
+             确认 Trae 客户端已登录并在运行，或改用「粘贴 JWT」登录。",
+            roots.len(),
+            scanned.pids_matched,
+            scanned.regions,
+            scanned.bytes / 1024
         ));
     };
     match store.add_trae_jwt(&best.jwt, None) {
-        Ok((user_id, exp_hours, cleared)) => ok_json(serde_json::json!({
-            "ok": true,
-            "user_id": user_id,
-            "expires_in_hours": exp_hours,
-            "cooldowns_cleared": cleared,
-            "candidates": hits.len(),
-            "source": best.source,
-            "scanned_app_dirs": roots.len(),
-            "used_default_roots": used_default_roots
-        })),
+        Ok((user_id, exp_hours, cleared)) => {
+            let stats = mem_stats.unwrap_or_default();
+            ok_json(serde_json::json!({
+                "ok": true,
+                "user_id": user_id,
+                "expires_in_hours": exp_hours,
+                "cooldowns_cleared": cleared,
+                "candidates": hits.len(),
+                "source": best.source,
+                "via": via,
+                "scanned_app_dirs": roots.len(),
+                "used_default_roots": used_default_roots,
+                "mem_pids_matched": stats.pids_matched,
+                "mem_pids_scanned": stats.pids_scanned,
+                "mem_regions": stats.regions,
+                "mem_bytes": stats.bytes
+            }))
+        }
         Err(e) => err_json(e),
     }
 }
