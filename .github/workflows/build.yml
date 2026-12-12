@@ -51,8 +51,8 @@ jobs:
 
   rust:
     name: Rust (aarch64/armv7/x86_64)
-    # 需要 app 的 APK 一起打进模块 zip（模块安装时自动装/更新管理器）
-    needs: [version-guard, app]
+    # 只依赖版本守卫：与 app 并行编译，模块 zip 由后面的 module job 汇总
+    needs: [version-guard]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -104,42 +104,12 @@ jobs:
           done
           ls -la dist/*/ | head -30
 
-      - name: Download manager APK (bundled into the module)
-        uses: actions/download-artifact@v4
-        with:
-          name: manager-apk
-          path: manager-apk
-
-      - name: Assemble KernelSU module zip
-        run: |
-          VERSION=$(tr -d ' \r\n' < VERSION)
-          CODE=$(awk -F. -v v="$VERSION" 'BEGIN{split(v,a,"."); printf "%d", a[1]*10000 + a[2]*100 + a[3]}')
-          STAGE="module-stage"
-          cp -r module "$STAGE"
-          mkdir -p "$STAGE/bin"
-          cp -r daemon/dist/arm64-v8a daemon/dist/armeabi-v7a daemon/dist/x86_64 "$STAGE/bin/"
-
-          # 管理器 APK 随模块分发：customize.sh 会在安装/升级时自动装或更新它。
-          # 没有 APK 时模块仍可装（只是不自动带管理器），故存在才拷。
-          if [ -f manager-apk/app-release-signed.apk ]; then
-            mkdir -p "$STAGE/manager"
-            cp manager-apk/app-release-signed.apk "$STAGE/manager/TraeClockManager.apk"
-            echo "APK bundled: $(ls -la "$STAGE/manager/")"
-          else
-            echo "::warning::manager APK artifact missing — module will not auto-install the manager"
-          fi
-
-          cd "$STAGE"
-          zip -r "../TraeClock-${VERSION}.zip" .
-          cd ..
-          mv "TraeClock-${VERSION}.zip" TraeClock.zip
-          ls -la TraeClock.zip
-
-      - name: Upload module artifact
+      - name: Upload Rust binaries (3 ABIs)
         uses: actions/upload-artifact@v4
         with:
-          name: module-zip
-          path: TraeClock.zip
+          name: rust-bin
+          path: daemon/dist
+
 
   app:
     name: Manager App APK
@@ -211,10 +181,67 @@ jobs:
           name: manager-apk
           path: app/app-release-signed.apk
 
+  module:
+    name: Module ZIP
+    # APK 与 Rust 二进制互不等待（并行编译），这里一次汇总成 KernelSU 模块 zip
+    needs: [version-guard, app, rust]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download manager APK
+        uses: actions/download-artifact@v4
+        with:
+          name: manager-apk
+          path: manager-apk
+
+      - name: Download Rust binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-bin
+          path: rustbin
+
+      - name: Assemble KernelSU module zip
+        run: |
+          VERSION=$(tr -d ' \r\n' < VERSION)
+          STAGE="module-stage"
+          cp -r module "$STAGE"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            mkdir -p "$STAGE/bin/$abi"
+            find rustbin -type f -path "*/$abi/*" -name 'traeclock*' -exec cp {} "$STAGE/bin/$abi/" \;
+            n=$(ls "$STAGE/bin/$abi" | wc -l)
+            if [ "$n" -ne 2 ]; then
+              echo "::error::expected 2 binaries for $abi, got $n"
+              exit 1
+            fi
+          done
+
+          # 管理器 APK 随模块分发：customize.sh 会在安装/升级时自动装或更新它。
+          # 没有 APK 时模块仍可装（只是不自动带管理器），故存在才拷。
+          if [ -f manager-apk/app-release-signed.apk ]; then
+            mkdir -p "$STAGE/manager"
+            cp manager-apk/app-release-signed.apk "$STAGE/manager/TraeClockManager.apk"
+            echo "APK bundled: $(ls -la "$STAGE/manager/")"
+          else
+            echo "::warning::manager APK artifact missing — module will not auto-install the manager"
+          fi
+
+          cd "$STAGE"
+          zip -r "../TraeClock-${VERSION}.zip" .
+          cd ..
+          mv "TraeClock-${VERSION}.zip" TraeClock.zip
+          ls -la TraeClock.zip
+
+      - name: Upload module artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: TraeClock.zip
+
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [version-guard, rust, app]
+    needs: [version-guard, app, rust, module]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
