@@ -41,7 +41,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import cn.traeclock.manager.ui.effect.BgEffectBackground
+import androidx.compose.foundation.background
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Text
@@ -54,7 +54,6 @@ import top.yukonga.miuix.kmp.window.WindowDialog
 private const val REPO_URL = "https://github.com/JingWen983/traeclock-ksu"
 private const val ISSUES_URL = "$REPO_URL/issues"
 private const val UPSTREAM_URL = "https://github.com/smart-open/TraeWorkAssistant"
-private const val NAVBAR_URL = "https://github.com/HyperNavBar/HyperNavBar"
 private const val GPL_URL = "https://www.gnu.org/licenses/gpl-3.0.txt"
 
 /**
@@ -117,17 +116,12 @@ fun AboutPage() {
     val topInset = LocalPageInsets.current.calculateTopPadding()
     val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    // HyperNavBar AboutPage 同款动态背景（RuntimeShader 渐变光斑，OS3 预设）：
-    // 深浅色都保留渐变，但基底色跟随全 App 底色（深色 = 纯黑，光斑浮在黑底上；
-    // 浅色 = surface 白底）。随滚动进度淡出（alpha = 1 - progress）。
-    // 不支持 RuntimeShader（API < 33）时组件内部自动退化为纯色 Box。
-    BgEffectBackground(
-        dynamicBackground = true,
-        isFullSize = true,
-        modifier = Modifier.fillMaxSize(),
-        alpha = { 1f - progress },
-        // 基底跟随全 App 底色（深色纯黑 / 浅色 Miuix 背景）；未提供时用 Miuix surface
-        baseColor = LocalAppBackground.current ?: MiuixTheme.colorScheme.surface,
+    // 背景不再自绘 shader：直接用主题底色（深色纯黑 / 浅色 Miuix 背景），
+    // 玻璃质感交给 miuix-glass 的卡片与顶栏。
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(LocalAppBackground.current ?: MiuixTheme.colorScheme.surface),
     ) {
         LazyColumn(
             state = listState,
@@ -191,7 +185,7 @@ fun AboutPage() {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                         InfoLine("管理器版本", "$versionName ($versionCode)")
                         InfoLine("模块版本", moduleVersion ?: "未检测到")
-                        InfoLine("技术栈", "Miuix ${BuildConfig.MIUIX_VERSION.substringBefore('-')} · Compose · Haze · libsu")
+                        InfoLine("技术栈", "Miuix ${BuildConfig.MIUIX_VERSION.substringBefore('-')} · Compose · Miuix Glass · libsu")
                         InfoLine("数据位置", "/data/adb/traeclock（仅 root 可读）")
                     }
                 }
@@ -279,15 +273,9 @@ fun AboutPage() {
                 UPSTREAM_URL,
                 uriHandler,
             )
-            CreditLine(
-                "HyperNavBar",
-                "GPL-3.0 · 液态玻璃底栏组件（SukiSU-Ultra 血统）",
-                NAVBAR_URL,
-                uriHandler,
-            )
             Text(
-                "第三方组件：Miuix（HyperOS Compose 组件）、Jetpack Compose、Haze（渐进模糊）、" +
-                    "libsu（root shell）、Gson。",
+                "第三方组件：Miuix（HyperOS Compose 组件，含 miuix-glass 玻璃材质 / miuix-blur 背景采样）、" +
+                    "Jetpack Compose、libsu（root shell）、Gson。",
                 style = MiuixTheme.textStyles.footnote1,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             )

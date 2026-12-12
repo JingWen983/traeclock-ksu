@@ -75,12 +75,14 @@ dependencies {
     // （MiuixIcons.Symbol.* + top.yukonga.miuix.kmp.symbol.Symbol 渲染）。
     implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuixVersion")
     implementation("top.yukonga.miuix.kmp:miuix-preference-android:$miuixVersion")
-    // HyperNavBar-style chrome: variable symbol icons + blur + Haze progressive top bar
+    // 图标：可变符号库（MiuixIcons.Symbol.* + Symbol 渲染）；背景采样：miuix-blur
     implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:$miuixVersion")
     implementation("top.yukonga.miuix.kmp:miuix-blur-android:$miuixVersion")
     // 0.9.5 起 RuntimeShader / isRuntimeShaderSupported / EdgeStroke 等渲染原语在 material
     implementation("top.yukonga.miuix.kmp:miuix-material-android:$miuixVersion")
-    implementation("dev.chrisbanes.haze:haze:1.7.3")
+    // 视觉效果改由 miuix 自己提供：miuix-glass 的 GlassTopAppBar / GlassNavigationBar /
+    // Modifier.glass(panel)（内部即 miuix-material 的玻璃材质 + 描边），不再自绘 shader。
+    implementation("top.yukonga.miuix.kmp:miuix-glass-android:$miuixVersion")
     implementation("com.github.topjohnwu.libsu:core:5.2.2")
     implementation("com.github.topjohnwu.libsu:service:5.2.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")

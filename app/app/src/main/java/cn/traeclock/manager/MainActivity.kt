@@ -17,20 +17,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.shape.CircleShape
-import dev.chrisbanes.haze.HazeProgressive
-import dev.chrisbanes.haze.HazeTint
-import dev.chrisbanes.haze.hazeEffect
-import dev.chrisbanes.haze.hazeSource
-import dev.chrisbanes.haze.rememberHazeState
-import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.glass.GlassIconButton
+import top.yukonga.miuix.kmp.glass.GlassNavigationBar
+import top.yukonga.miuix.kmp.glass.GlassNavigationBarDefaults
+import top.yukonga.miuix.kmp.glass.GlassNavigationItem
+import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
-import cn.traeclock.manager.ui.liquid.LiquidGlassNavigationBar
-import cn.traeclock.manager.ui.liquid.LiquidGlassNavigationBarItem
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -183,180 +181,89 @@ fun TraeClockApp() {
             MiuixIcons.Symbol.Settings,
         )
 
-        // Haze progressive top-bar blur (HyperNavBar TopBarBlurConfig values).
-        // miuix-blur requires API 33 RuntimeShader; below that fall back to a
-        // plain surface bar (null = blur disabled, same as HyperNavBar).
-        val hazeState = if (android.os.Build.VERSION.SDK_INT >= 33) rememberHazeState() else null
-        val surfaceColor = MiuixTheme.colorScheme.surface
-        // 深色判定改用系统的深浅标志（与 MiuixTheme 的 ColorSchemeMode.System 同源），
-        // 不再用 surface 亮度反推 —— 后者在浅色 palette 上可能误判，导致「浅色模式
-        // 背景不生效」（被判成深色 → 底色走了纯黑/顶栏被刷同色）。
+        // 视觉效果统一交给 miuix-glass / miuix-material：顶栏 progressiveBlur、底栏玻璃胶囊、
+        // 玻璃面板全由库渲染（内部就是 miuix-material 的玻璃材质 + RuntimeShader 描边），
+        // 应用侧不再自绘 shader / 反光 / 折射。API < 33 时库自带纯色回退。
         val isDarkTheme = androidx.compose.foundation.isSystemInDarkTheme()
-        // 颜色全部来自当前调色板（莫奈取色后即壁纸色系），不再写死任何 hex。
-        // 深色页底仍用纯黑（OLED 省电且与 Miuix 深色 background 同色）。
+        // 颜色全部来自当前调色板（莫奈取色后即壁纸色系），不写死 hex。
         val appBackground = if (isDarkTheme) Color.Black else MiuixTheme.colorScheme.background
-        // 卡片底色：浅色 palette 的 surfaceContainer 与 background 只差 2~3 个色阶，肉眼分不出边界
-        // （用户反馈「浅色模式背景不生效」），所以用高一档的 surfaceContainerHigh；深色沿用 surfaceContainer。
         val cardColor =
             if (isDarkTheme) MiuixTheme.colorScheme.surfaceContainer else MiuixTheme.colorScheme.surfaceContainerHigh
-        val barColor = if (hazeState != null) androidx.compose.ui.graphics.Color.Transparent else appBackground
 
-        // liquid-glass bottom bar backdrop: content is captured into a layer
-        // and refracted through the pill (miuix-blur)
+        // 玻璃要采样的内容层：内容画进 layer，玻璃表面的模糊/折射从它取
         val backdrop = rememberLayerBackdrop {
             drawRect(appBackground)
             drawContent()
         }
 
-        // bottom bar footprint, measured from the real pill (see LiquidGlassBottomBar):
-        // FABs and page bottom padding offset from it, so the gap is identical on
-        // gesture-nav and 3-button-nav devices instead of a fixed dp guess.
-        var barSpace by remember { mutableStateOf(92.dp) }
+        // 底栏 footprint：胶囊高度 + 外边距 + 系统导航条 inset（FAB / 页面底部据此让位）
+        val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val barSpace = GlassNavigationBarDefaults.Height + 16.dp + navInset
 
         Box(Modifier.fillMaxSize().background(appBackground)) {
-            // page host: Haze blur source + top bar with progressive blur
             top.yukonga.miuix.kmp.basic.Scaffold(
                 modifier = Modifier.fillMaxSize(),
                 containerColor = androidx.compose.ui.graphics.Color.Transparent,
                 contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
                 topBar = {
-                    Box {
-                        if (hazeState != null) {
-                            Box(
-                                Modifier
-                                    .matchParentSize()
-                                    .hazeEffect(state = hazeState) {
-                                        blurRadius = 15.dp
-                                        backgroundColor = appBackground
-                                        noiseFactor = 0f
-                                        // 更透：着色叠加从 0.3 降到 0.15（模糊强度不变，
-                                        // 底色透出更多）；progressive 保持全强度——
-                                        // 渐隐会在栏底露出暗色带（此前用户报过的黑块）
-                                        tints = listOf(HazeTint(appBackground.copy(alpha = 0.15f)))
-                                        progressive = HazeProgressive.Brush(
-                                            androidx.compose.ui.graphics.Brush.verticalGradient(
-                                                0f to Color.Black,
-                                                1f to Color.Black,
-                                            )
-                                        )
-                                    }
-                            )
-                        }
-                        // 关于页走二级页面顶栏（返回箭头）；其余沿用标签标题
-                        if (showAbout) {
-                            TopAppBar(
-                                title = "关于",
-                                color = barColor,
-                                navigationIcon = {
-                                    IconButton(onClick = { showAbout = false }) {
-                                        Symbol(
-                                            symbol = MiuixIcons.Symbol.Back,
-                                            contentDescription = "返回",
-                                            tint = MiuixTheme.colorScheme.onBackground,
-                                        )
-                                    }
-                                },
-                            )
-                        } else {
-                            TopAppBar(
-                                title = tabs[tab],
-                                color = barColor,
-                            )
-                        }
-                    }
+                    // 关于页走二级页面顶栏（返回箭头）；其余沿用标签标题
+                    GlassTopAppBar(
+                        title = if (showAbout) "关于" else tabs[tab],
+                        backdrop = backdrop,
+                        progressiveBlur = true,
+                        navigationIcon = {
+                            if (showAbout) {
+                                GlassIconButton(
+                                    onClick = { showAbout = false },
+                                    backdrop = backdrop,
+                                ) {
+                                    Symbol(
+                                        symbol = MiuixIcons.Symbol.Back,
+                                        contentDescription = "返回",
+                                        tint = MiuixTheme.colorScheme.onBackground,
+                                    )
+                                }
+                            }
+                        },
+                    )
                 },
             ) { innerPadding ->
-                // content fills the FULL screen so the blurred top bar has something
-                // behind it (HyperNavBar pattern); pages consume the paddings themselves
+                // 内容铺满整屏，顶栏的渐进模糊才有东西可采
                 CompositionLocalProvider(
                     LocalPageInsets provides innerPadding,
                     LocalBottomBarSpace provides barSpace,
                     LocalAppBackground provides appBackground,
                     LocalCardColor provides cardColor,
                 ) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .then(if (hazeState != null) Modifier.hazeSource(hazeState) else Modifier)
-                        .layerBackdrop(backdrop)
-                ) {
-                    when {
-                        showAbout -> AboutPage()
-                        tab == 0 -> HomePage()
-                        tab == 1 -> AccountsPage()
-                        tab == 2 -> LogPage()
-                        else -> SettingsPage(onOpenAbout = { showAbout = true })
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .layerBackdrop(backdrop)
+                    ) {
+                        when {
+                            showAbout -> AboutPage()
+                            tab == 0 -> HomePage()
+                            tab == 1 -> AccountsPage()
+                            tab == 2 -> LogPage()
+                            else -> SettingsPage(onOpenAbout = { showAbout = true })
+                        }
                     }
                 }
             }
-                }
             if (!showAbout) {
-                LiquidGlassBottomBar(
-                    tabs = tabs,
-                    icons = icons,
-                    selected = tab,
+                GlassNavigationBar(
+                    items = tabs.mapIndexed { index, label ->
+                        GlassNavigationItem(
+                            icon = icons[index].toImageVector(),
+                            label = label,
+                            contentDescription = label,
+                        )
+                    },
+                    selectedIndex = tab,
                     onSelect = { tab = it },
                     backdrop = backdrop,
-                    onSpaceChange = { barSpace = it },
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
-            }
-        }
-    }
-}
-
-/** Full HyperNavBar/SukiSU liquid glass bar (ported components in ui/liquid/,
- *  GPL-3.0 — TraeClock is GPL-3.0 as a whole since this port). Wraps the
- *  upstream LiquidGlassNavigationBar with our tab model. */
-@Composable
-private fun LiquidGlassBottomBar(
-    tabs: List<String>,
-    icons: List<top.yukonga.miuix.kmp.symbol.VariableSymbol>,
-    selected: Int,
-    onSelect: (Int) -> Unit,
-    backdrop: top.yukonga.miuix.kmp.blur.Backdrop,
-    onSpaceChange: (androidx.compose.ui.unit.Dp) -> Unit = {},
-    modifier: Modifier = Modifier,
-) {
-    val navigationBarBottom = androidx.compose.foundation.layout.WindowInsets
-        .navigationBars.asPaddingValues().calculateBottomPadding()
-    val bottomPadding = if (navigationBarBottom != 0.dp) 8.dp + navigationBarBottom else 28.dp
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    Box(modifier = modifier.fillMaxWidth()) {
-        // outer box carries the bottom padding so the measured inner node is the
-        // pill alone (horizontal-only padding cannot change height) → footprint =
-        // pill height + bottom padding, reported to FABs / page content
-        Box(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = bottomPadding),
-        ) {
-            LiquidGlassNavigationBar(
-                modifier = Modifier
-                    .pointerInput(Unit) { detectTapGestures { } }
-                    .padding(start = 28.dp, end = 28.dp)
-                    .onGloballyPositioned { coords ->
-                        val pill = with(density) { coords.size.height.toDp() }
-                        if (pill > 0.dp) onSpaceChange(pill + bottomPadding)
-                    },
-                selectedIndex = selected,
-                onSelected = onSelect,
-                backdrop = backdrop,
-                tabsCount = tabs.size,
-            ) { activateTab ->
-                tabs.forEachIndexed { index, label ->
-                    LiquidGlassNavigationBarItem(
-                        selected = selected == index,
-                        onClick = { activateTab(index) },
-                        modifier = Modifier.defaultMinSize(minWidth = 76.dp),
-                    ) {
-                        Symbol(symbol = icons[index], contentDescription = label)
-                        Text(
-                            text = label,
-                            style = MiuixTheme.textStyles.footnote2,
-                        )
-                    }
-                }
             }
         }
     }

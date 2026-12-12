@@ -30,6 +30,8 @@
 - **WorkBuddy / CodeBuddy**（codebuddy.cn）：双域名探测、已签容错、401 刷新一次重试、上游失败详情（error/error_description）透传、奖励宽容解析 + 余额差值兜底、机器/会话双指纹、扫码 OAuth（copilot.tencent.com state 流）
 - **豆包**：桌面端 cookie 解密功能**不可移植**，未包含。
 
+> **v0.5.36**：**视觉效果全部改由 miuix 自己提供**——新增依赖 `miuix-glass`，顶栏换 `GlassTopAppBar`（`progressiveBlur` 采样 backdrop，替掉原来的 Haze 渐进模糊）、底栏换 `GlassNavigationBar`（玻璃胶囊 + 拖拽指示器 + 库自带渲染与回退），玻璃材质/描边全部来自 `miuix-material`。删掉了自绘实现：`ui/liquid/`（液态玻璃底栏、Lens、InnerShadow、InteractiveHighlight、CombinedBackdrop、DampedDragAnimation、Vibrancy，共 7 文件 ≈1.28k 行）与 `ui/effect/`（OS2/OS3 背景 shader，7 文件 ≈0.81k 行），Haze 依赖一并移除。「关于」页背景改为纯主题底色（深色纯黑 / 浅色 palette 背景），技术栈标注 `Miuix Glass`。
+>
 > **v0.5.35**：Trae 登录多了**粘贴 JWT** 通道——把 Trae 客户端的 `Cloud-IDE-JWT` 粘进「添加账号 › Trae · 粘贴 JWT 登录」就直接建账号（`traeclockctl trae-add-jwt` 从 payload 的 `data.id`/`auth_id`/`sub` 解 user_id，重复粘贴只更新不重复建，并顺带解除旧凭证留下的永久冷却）。授权页那条 WebView 路仍保留为主路径，白屏时**不必**再跳浏览器。
 >
 > **v0.5.34**：Trae 登录**回到应用内为主**——WebView 默认改用设备真实 UA（不再伪装桌面 UA）、放行第三方 cookie、开启 `useWideViewPort`；工具栏加了「UA:设备/桌面」一键切换与「复制诊断」，并会显示 console/JS 报错和白屏判定（`body` 无文字即判渲染失败并给出原因）。
