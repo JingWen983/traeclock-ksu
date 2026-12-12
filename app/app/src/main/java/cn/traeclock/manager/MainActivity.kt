@@ -792,6 +792,12 @@ fun AccountsPage() {
         var showAddSheet by remember { mutableStateOf(false) }
         // 浏览器授权路径：应用自己监听 127.0.0.1:17388 接 Trae 的回调（WebView 白屏时的主路径）
         var catcher by remember { mutableStateOf<TraeLoginCatcher?>(null) }
+        // 粘贴 JWT 登录（不经过网页）：白屏时的确定性路径
+        var showJwtDialog by remember { mutableStateOf(false) }
+        var jwtText by remember { mutableStateOf("") }
+        var jwtName by remember { mutableStateOf("") }
+        var jwtBusy by remember { mutableStateOf(false) }
+        var jwtError by remember { mutableStateOf("") }
         androidx.compose.runtime.DisposableEffect(Unit) { onDispose { catcher?.stop() } }
 
         fun refresh() = scope.launch {
@@ -1124,6 +1130,7 @@ fun AccountsPage() {
                     listOf(
                         Triple("Trae", "应用内登录") { startFlow(Apps.TRAE) },
                         Triple("Trae", "浏览器授权（应用内白屏时用这个）") { startBrowserFlow() },
+                        Triple("Trae", "粘贴 JWT 登录（不经过网页）") { showJwtDialog = true },
                         Triple("WorkBuddy", "扫码 / 网页登录") { startFlow(Apps.WB) },
                     ).forEach { (label, hint, action) ->
                         Row(
@@ -1151,6 +1158,72 @@ fun AccountsPage() {
                             Text("添加 ›", style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                         }
                     }
+                }
+            }
+        }
+
+        // 粘贴 JWT 登录：不经过授权页，直接把凭证交给 daemon 建账号
+        if (showJwtDialog) {
+            WindowDialog(
+                show = true,
+                title = "粘贴 JWT 登录",
+                onDismissRequest = { if (!jwtBusy) showJwtDialog = false },
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(
+                        "把 Trae 客户端里的 Cloud-IDE-JWT 粘进来即可，不需要打开网页授权页。",
+                        style = MiuixTheme.textStyles.footnote2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    TextField(
+                        value = jwtText,
+                        onValueChange = { jwtText = it },
+                        label = "JWT（可带 Cloud-IDE-JWT / Bearer 前缀）",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextField(
+                        value = jwtName,
+                        onValueChange = { jwtName = it },
+                        label = "昵称（可留空）",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (jwtError.isNotEmpty()) {
+                        Text(
+                            jwtError,
+                            style = MiuixTheme.textStyles.footnote2,
+                            color = MiuixTheme.colorScheme.error,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    }
+                    TextButton(
+                        text = if (jwtBusy) "导入中…" else "确定",
+                        enabled = !jwtBusy && jwtText.isNotBlank(),
+                        onClick = {
+                            scope.launch {
+                                jwtBusy = true
+                                jwtError = ""
+                                val rr = withContext(Dispatchers.IO) { RootCtl.traeAddJwt(jwtText, jwtName) }
+                                val jj = rr.json()
+                                jwtBusy = false
+                                if (jj != null && jj.get("ok")?.asBoolean == true) {
+                                    result = "✅ 已导入 Trae 账号：" + (jj.get("user_id")?.asString ?: "")
+                                    showJwtDialog = false
+                                    jwtText = ""
+                                    jwtName = ""
+                                    refresh()
+                                } else {
+                                    jwtError = jj?.get("error")?.asString ?: rr.stdout.take(200)
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextButton(
+                        text = "取消",
+                        onClick = { showJwtDialog = false },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }

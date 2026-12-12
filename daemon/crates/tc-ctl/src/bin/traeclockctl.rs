@@ -13,6 +13,7 @@
 //!   checkin-log                 — human summary log
 //!   trae-login-url              — start a Trae OAuth session → {url, state}
 //!   trae-callback <url>         — finish a Trae OAuth login from the callback
+//!   trae-add-jwt <jwt> [name]   — 直接粘贴 Trae JWT 建账号（不经过网页授权，v0.5.35）
 //!   trae-refresh <uid>          — force refresh one Trae account
 //!   wb-start <name?>            — WorkBuddy OAuth: state → {state, auth_url}
 //!   wb-poll <state>             — WorkBuddy OAuth: poll once → token if done
@@ -64,6 +65,7 @@ fn main() {
         Some("trae-login-url") => cmd_trae_login_url(&store),
         Some("trae-wait") => cmd_trae_wait(args.get(1).map(|s| s.as_str())),
         Some("trae-callback") => cmd_trae_callback(&store, args.get(1).map(|s| s.as_str())),
+        Some("trae-add-jwt") => cmd_trae_add_jwt(&store, &args[1..]),
         Some("trae-refresh") => cmd_trae_refresh(&store, args.get(1).map(String::as_str)),
         Some("wb-start") => cmd_wb_start(&store),
         Some("wb-poll") => cmd_wb_poll(&store, args.get(1).map(String::as_str)),
@@ -79,7 +81,7 @@ fn main() {
 fn print_usage() {
     eprintln!(
         "usage: traeclockctl <status|accounts|add|remove|enable|disable|run-now|config|log|checkin-log|clean-logs|\
-trae-login-url|trae-callback|trae-refresh|wb-start|wb-poll|clear-cooldown|credits|credit-diffs|debug-credits|daemon-pid> [args]"
+trae-login-url|trae-callback|trae-add-jwt|trae-refresh|wb-start|wb-poll|clear-cooldown|credits|credit-diffs|debug-credits|daemon-pid> [args]"
     );
 }
 
@@ -277,7 +279,28 @@ fn cmd_add(store: &Store, args: &[String]) -> i32 {
     }
 }
 
-fn merge_account(a: &mut Account, v: &serde_json::Value, app: &str, now: &str) {
+
+/// v0.5.35：应用内「粘贴 JWT」登录。不经过 Trae 的授权页（那页是纯 CSR，WebView 里容易白屏），
+/// 直接从用户已有的凭证建账号：JWT payload 里的 data.id / auth_id / sub 就是 user_id。
+fn cmd_trae_add_jwt(store: &Store, args: &[String]) -> i32 {
+    let raw = args.first().map(String::as_str).unwrap_or("").trim();
+    if raw.is_empty() {
+        return err_json("缺少 JWT 参数（可带 Cloud-IDE-JWT / Bearer 前缀）".into());
+    }
+    let name = args
+        .get(1)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match store.add_trae_jwt(raw, name.as_deref()) {
+        Ok((user_id, exp_hours, cleared)) => ok_json(serde_json::json!({
+            "ok": true,
+            "user_id": user_id,
+            "expires_in_hours": exp_hours,
+            "cooldowns_cleared": cleared
+        })),
+        Err(e) => err_json(e),
+    }
+}fn merge_account(a: &mut Account, v: &serde_json::Value, app: &str, now: &str) {
     let dig = |keys: &[&str]| {
         tc_core::envelope::dig(v, keys).and_then(|x| x.as_str()).map(String::from)
     };

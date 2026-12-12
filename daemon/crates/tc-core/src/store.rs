@@ -236,6 +236,57 @@ impl Store {
     /// v0.5.28：清除账号冷却（uid = None 清全部），返回清除条数。
     /// 永久冷却（AuthRejected / SessionDead / NoJwt / BadJwt 落 9_999_999_999）
     /// 此前没有任何解除入口，账号一旦被判死就永远静默跳过——重登换凭证也救不回来。
+    /// v0.5.35：粘贴 JWT 登录——不经过 Trae 的授权页（那页是纯 CSR，WebView 里常白屏），
+    /// 直接从已有凭证建/更新账号。返回 (user_id, 剩余有效小时数, 解除的冷却条数)。
+    pub fn add_trae_jwt(
+        &self,
+        jwt_full: &str,
+        name: Option<&str>,
+    ) -> Result<(String, Option<f64>, usize), String> {
+        let raw = jwt_full.trim();
+        if raw.is_empty() {
+            return Err("缺少 JWT（可带 Cloud-IDE-JWT / Bearer 前缀）".into());
+        }
+        let token = raw
+            .strip_prefix("Cloud-IDE-JWT ")
+            .or_else(|| raw.strip_prefix("Bearer "))
+            .unwrap_or(raw)
+            .trim();
+        let info = crate::jwt::parse(token);
+        let Some(user_id) = info.user_id.clone() else {
+            return Err("JWT 里没有 user_id（data.id / auth_id / sub 都没有）".into());
+        };
+        let now = crate::util::now_iso_local();
+        let mut file = self.accounts();
+        let clean_name = name.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(existing) = file
+            .accounts
+            .iter_mut()
+            .find(|a| a.app == "trae" && a.user_id == user_id)
+        {
+            existing.jwt = Some(token.to_string());
+            existing.refresh_token_invalid = false;
+            if let Some(n) = clean_name {
+                existing.name = n.to_string();
+            }
+        } else {
+            let fallback = user_id.clone();
+            file.accounts.push(Account {
+                app: "trae".to_string(),
+                user_id: user_id.clone(),
+                name: clean_name.map(String::from).unwrap_or(fallback),
+                enabled: true,
+                created_at: Some(now),
+                jwt: Some(token.to_string()),
+                ..Default::default()
+            });
+        }
+        self.save_accounts(&file)?;
+        // 换了新凭证 → 旧的永久冷却（AuthRejected/NoJwt/BadJwt）前提已失效
+        let cleared = self.clear_cooldowns(Some(user_id.as_str())).unwrap_or(0);
+        Ok((user_id, info.exp_hours, cleared))
+    }
+
     pub fn clear_cooldowns(&self, uid: Option<&str>) -> Result<usize, String> {
         let mut cd = self.cooldowns();
         let before = cd.cooldowns.len();
@@ -383,6 +434,39 @@ mod tests {
         d
     }
 
+    /// v0.5.35：粘贴 JWT 登录——从 payload 解出 user_id 建账号，重复粘贴只更新不重复建。
+    #[test]
+    fn add_trae_jwt_creates_updates_and_rejects_garbage() {
+        use base64::Engine;
+        let dir = tmpdir();
+        let st = Store::new(&dir);
+        st.ensure_dirs().unwrap();
+        let enc = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.as_bytes());
+        let payload = enc("{\"data\":{\"id\":\"uid-77\"},\"exp\":4102444800}");
+        let jwt = format!("{}.{}.sig", enc("{\"alg\":\"none\"}"), payload);
+        let (uid, exp_hours, cleared) = st
+            .add_trae_jwt(&format!("Cloud-IDE-JWT {jwt}"), Some("测试号"))
+            .unwrap();
+        assert_eq!(uid, "uid-77");
+        assert!(exp_hours.unwrap_or(0.0) > 0.0);
+        assert_eq!(cleared, 0);
+        let accounts = st.accounts();
+        assert_eq!(accounts.accounts.len(), 1);
+        assert_eq!(accounts.accounts[0].app, "trae");
+        assert_eq!(accounts.accounts[0].name, "测试号");
+        assert_eq!(accounts.accounts[0].jwt.as_deref(), Some(jwt.as_str()));
+
+        // 再粘一次（不带名字、不带前缀）：不新增账号，只更新凭证
+        let (uid2, _, _) = st.add_trae_jwt(&jwt, None).unwrap();
+        assert_eq!(uid2, "uid-77");
+        let again = st.accounts();
+        assert_eq!(again.accounts.len(), 1);
+        assert_eq!(again.accounts[0].name, "测试号");
+
+        // 垃圾输入必须报错，而不是建出空账号
+        assert!(st.add_trae_jwt("not-a-jwt", None).is_err());
+        assert!(st.add_trae_jwt("   ", None).is_err());
+    }
     /// v0.5.28：永久冷却（AuthRejected/NoJwt/BadJwt）此前无解除入口——
     /// 账号一旦被判死就永远静默跳过，重登也救不回来。
     #[test]

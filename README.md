@@ -30,6 +30,8 @@
 - **WorkBuddy / CodeBuddy**（codebuddy.cn）：双域名探测、已签容错、401 刷新一次重试、上游失败详情（error/error_description）透传、奖励宽容解析 + 余额差值兜底、机器/会话双指纹、扫码 OAuth（copilot.tencent.com state 流）
 - **豆包**：桌面端 cookie 解密功能**不可移植**，未包含。
 
+> **v0.5.35**：Trae 登录多了**粘贴 JWT** 通道——把 Trae 客户端的 `Cloud-IDE-JWT` 粘进「添加账号 › Trae · 粘贴 JWT 登录」就直接建账号（`traeclockctl trae-add-jwt` 从 payload 的 `data.id`/`auth_id`/`sub` 解 user_id，重复粘贴只更新不重复建，并顺带解除旧凭证留下的永久冷却）。授权页那条 WebView 路仍保留为主路径，白屏时**不必**再跳浏览器。
+>
 > **v0.5.34**：Trae 登录**回到应用内为主**——WebView 默认改用设备真实 UA（不再伪装桌面 UA）、放行第三方 cookie、开启 `useWideViewPort`；工具栏加了「UA:设备/桌面」一键切换与「复制诊断」，并会显示 console/JS 报错和白屏判定（`body` 无文字即判渲染失败并给出原因）。
 >
 > **v0.5.32**：修复「Trae 登录页在应用内 WebView 白屏」——授权页是 React SPA（脚本走 `lf-cdn.trae.com.cn`）且挂了字节风控 SDK，WebView 里常不出内容，而系统浏览器正常。现在 `添加账号` 多了 **Trae · 浏览器授权** 一行：应用自己在 `127.0.0.1:17388` 起一次性监听接住浏览器重定向（`/authorize?code=…`），再交给 `traeclockctl trae-callback`；WebView 路径同时补上 `window.open` 建窗转发与主框架 4xx/5xx 诊断，「浏览器打开」按钮也改为走同一条监听路径。

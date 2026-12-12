@@ -132,6 +132,10 @@ object RootCtl {
 
     fun traeCallback(url: String): CtlResult = call("trae-callback", url)
 
+    /** 粘贴 JWT 登录：daemon 从 payload 解出 user_id 直接建账号，完全跳过网页授权页。 */
+    fun traeAddJwt(jwt: String, name: String = ""): CtlResult =
+        if (name.isBlank()) call("trae-add-jwt", jwt) else call("trae-add-jwt", jwt, name)
+
     fun traeRefresh(uid: String): CtlResult = call("trae-refresh", uid)
 
     fun wbStart(): JsonObject? = call("wb-start").json()
