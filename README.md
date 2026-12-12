@@ -30,6 +30,8 @@
 - **WorkBuddy / CodeBuddy**（codebuddy.cn）：双域名探测、已签容错、401 刷新一次重试、上游失败详情（error/error_description）透传、奖励宽容解析 + 余额差值兜底、机器/会话双指纹、扫码 OAuth（copilot.tencent.com state 流）
 - **豆包**：桌面端 cookie 解密功能**不可移植**，未包含。
 
+> **v0.5.38**：应用内登录页再收拾一轮。① 顶栏只留「关闭 / 标题 / 诊断 / 浏览器」，**UA 三档挪进诊断面板**（切完自动重载），标题不再被按钮挤掉。② 诊断条目改名 `FAIL`，现在同时记录**子资源传输层失败**（host + `netErr=errorCode`，DNS/TLS/连接被拒）和 HTTP 4xx/5xx——之前只记 HTTP 码，JS 里的 `Network request failed` 对不上号；白屏判定会直接带上这些失败项。③ 清掉删除自绘视觉层后遗留的 7 个无用 import（`defaultMinSize`/`pointerInput`/`detectTapGestures`/`async`/`Icon`/`IconButton`/`onGloballyPositioned`）。
+>
 > **v0.5.37**：修「登录页看不到」和「白屏但无解释」。① 应用内登录页的日志不再是常驻大块——诊断默认收起成顶栏一个「诊断」按钮，展开后固定 128dp 可滚动、摆在网页**下方**，WebView 改用 `weight(1f)` 拿满剩余高度（之前 `fillMaxSize` 在 Column 里溢出，网页被上方日志挤到看不见）。② UA 改成三档循环：**Chrome 手机 UA（默认，去掉 WebView 自带的 `; wv)` 标记）** → 设备原样 → 桌面。字节风控 SDK 见到 `wv` 会判非浏览器环境，白屏 + `Network request failed` 多半来自这里。③ 子资源 4xx/5xx 现在逐个记录（host + 状态码，最多 4 条）并进「复制」文本，白屏能直接看出是哪个 API 被拒；同时补上 `setAcceptCookie(true)` + `CookieManager.flush()`。
 >
 > **v0.5.36**：**视觉效果全部改由 miuix 自己提供**——新增依赖 `miuix-glass`，顶栏换 `GlassTopAppBar`（`progressiveBlur` 采样 backdrop，替掉原来的 Haze 渐进模糊）、底栏换 `GlassNavigationBar`（玻璃胶囊 + 拖拽指示器 + 库自带渲染与回退），玻璃材质/描边全部来自 `miuix-material`。删掉了自绘实现：`ui/liquid/`（液态玻璃底栏、Lens、InnerShadow、InteractiveHighlight、CombinedBackdrop、DampedDragAnimation、Vibrancy，共 7 文件 ≈1.28k 行）与 `ui/effect/`（OS2/OS3 背景 shader，7 文件 ≈0.81k 行），Haze 依赖一并移除。「关于」页背景改为纯主题底色（深色纯黑 / 浅色 palette 背景），技术栈标注 `Miuix Glass`。

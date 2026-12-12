@@ -25,9 +25,6 @@ import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.foundation.gestures.detectTapGestures
 import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
@@ -55,7 +52,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
@@ -63,8 +59,6 @@ import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.FloatingActionButton
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.LinearProgressIndicator
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Switch
@@ -78,7 +72,6 @@ import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.viewinterop.AndroidView
 
 /** Scaffold inner paddings passed down so pages can scroll UNDER the blurred top bar. */
@@ -1196,8 +1189,9 @@ private fun LoginWebviewContent(
     var consoleLog by remember(url) { mutableStateOf("") }
     // 诊断默认收起：以前日志常驻并占掉大半个页面，登录表单根本没地方显示（用户反馈）
     var showDiag by remember(url) { mutableStateOf(false) }
-    // 子资源 4xx/5xx：风控拒绝时表现为「页面白 + Network request failed」，这里是罪证
-    var httpErrors by remember(url) { mutableStateOf(listOf<String>()) }
+    // 子资源的失败（HTTP 4xx/5xx 与传输层 errorCode）：风控拒绝时表现为
+    // 「页面白 + Network request failed」，这里是罪证
+    var failures by remember(url) { mutableStateOf(listOf<String>()) }
     // UA 三档：默认用「不带 wv 标记的 Chrome 手机 UA」。WebView 默认 UA 里带 "; wv)"，
     // 字节的风控 SDK 见到 wv 会直接判成非浏览器环境（白屏 + Network request failed）。
     var uaMode by remember(url) { mutableIntStateOf(0) }
@@ -1222,7 +1216,7 @@ private fun LoginWebviewContent(
     fun diagText(): String = "URL: " + currentUrl +
         "\nUA: " + currentUa() +
         "\nERR: " + lastError.ifBlank { "无" } +
-        "\nHTTP: " + (if (httpErrors.isEmpty()) "正常" else httpErrors.joinToString(" ; ")) +
+        "\nFAIL: " + (if (failures.isEmpty()) "无" else failures.joinToString(" ; ")) +
         "\nLOG:\n" + consoleLog
 
     // Dialog 窗口默认透明 + WebView 白底，首帧合成会闪；给实心底色并让开系统栏。
@@ -1246,8 +1240,7 @@ private fun LoginWebviewContent(
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
-            // 三档循环切换 UA；切完立刻重载（复用同一个 WebView，cookie 不丢）
-            TextButton(text = uaLabel, onClick = { uaMode = (uaMode + 1) % 3; reloadTick++ })
+            // UA 三档切到诊断面板里（顶栏要留给标题和网页，别拿按钮占满一行）
             TextButton(text = if (showDiag) "收起诊断" else "诊断", onClick = { showDiag = !showDiag })
             TextButton(text = "浏览器", onClick = { onOpenInBrowser(currentUrl) })
         }
@@ -1316,7 +1309,7 @@ private fun LoginWebviewContent(
                             // 子资源失败也记下来：白屏多半是这些 API 被拒
                             val host = request.url.host ?: "?"
                             val entry = host + " " + errorResponse.statusCode
-                            httpErrors = (httpErrors + entry).distinct().takeLast(4)
+                            failures = (failures + entry).distinct().takeLast(4)
                         }
                     }
 
@@ -1327,6 +1320,11 @@ private fun LoginWebviewContent(
                     ) {
                         if (request.isForMainFrame) {
                             lastError = "${error.description} (code=${error.errorCode}) — $currentUrl"
+                        } else {
+                            // 传输层失败（DNS/TLS/连接被拒）：JS 那边只会报 Network request failed，
+                            // 真正的原因是这条，连 host + errorCode 一起留给诊断
+                            val host = request.url.host ?: "?"
+                            failures = (failures + (host + " netErr=" + error.errorCode)).distinct().takeLast(4)
                         }
                     }
 
@@ -1338,7 +1336,7 @@ private fun LoginWebviewContent(
                         super.onPageStarted(view, u, favicon)
                         doneLoading = false
                         lastError = ""
-                        httpErrors = listOf()
+                        failures = listOf()
                         // 尽早挂错误钩子：页面 boot 阶段抛错也能抓到
                         runCatching {
                             view.evaluateJavascript(
@@ -1363,7 +1361,7 @@ private fun LoginWebviewContent(
                                 val textLen = parts.getOrNull(0)?.toIntOrNull() ?: -1
                                 if (textLen <= 0) {
                                     val jsErr = parts.getOrNull(1).orEmpty().trim().ifBlank { "无" }
-                                    val http = if (httpErrors.isEmpty()) "" else "；失败请求：" + httpErrors.joinToString(", ")
+                                    val http = if (failures.isEmpty()) "" else "；失败请求：" + failures.joinToString(", ")
                                     lastError = "页面已加载但没有内容（渲染失败）。JS 报错：" + jsErr + http
                                 }
                             }
@@ -1440,6 +1438,8 @@ private fun LoginWebviewContent(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("诊断", style = MiuixTheme.textStyles.footnote2, modifier = Modifier.weight(1f))
+                    // 三档循环切换 UA；切完立刻重载（复用同一个 WebView，cookie 不丢）
+                    TextButton(text = uaLabel, onClick = { uaMode = (uaMode + 1) % 3; reloadTick++ })
                     TextButton(
                         text = "复制",
                         onClick = {
@@ -1450,7 +1450,7 @@ private fun LoginWebviewContent(
                     )
                 }
                 Text(
-                    "HTTP: " + (if (httpErrors.isEmpty()) "正常" else httpErrors.joinToString(" ; ")) + "\n" +
+                    "FAIL: " + (if (failures.isEmpty()) "无" else failures.joinToString(" ; ")) + "\n" +
                         consoleLog.ifBlank { "（暂无 console 输出）" },
                     style = MiuixTheme.textStyles.footnote2,
                     fontFamily = FontFamily.Monospace,
