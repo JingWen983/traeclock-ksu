@@ -1192,6 +1192,7 @@ private fun EmbeddedLoginWebview(
             title = title,
             onClose = onClose,
             onTraeCallback = onTraeCallback,
+            onOpenInBrowser = onOpenInBrowser,
             onWbFinish = onWbFinish,
         )
     }
@@ -1203,6 +1204,7 @@ private fun LoginWebviewContent(
     title: String,
     onClose: () -> Unit,
     onTraeCallback: (String) -> Unit,
+    onOpenInBrowser: (String) -> Unit,
     onWbFinish: () -> Unit,
 ) {
     val isTrae = title.startsWith("Trae")
