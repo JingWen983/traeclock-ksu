@@ -1215,6 +1215,14 @@ private fun LoginWebviewContent(
     // diagnostics for blank pages: surface the last failed URL + error
     var lastError by remember(url) { mutableStateOf("") }
     var currentUrl by remember(url) { mutableStateOf(url) }
+    // 诊断：把页面自己的 console / 未捕获错误抓上来，白屏时不用猜
+    var consoleLog by remember(url) { mutableStateOf("") }
+    // UA 开关：授权页对 UA 敏感，默认设备真实 UA，可一键切桌面 UA 重试
+    var useDesktopUa by remember(url) { mutableStateOf(false) }
+    // 用来强制重建 WebView（切 UA / 重载）
+    var reloadTick by remember(url) { mutableIntStateOf(0) }
+    val deviceUa = remember(url) { android.webkit.WebSettings.getDefaultUserAgent(context) }
+    val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
     // 不透明底色 + 系统栏避让：Dialog 窗口默认透明，WebView 白底在合成首帧会
     // 闪一下（用户反馈「登录时网页闪屏」）。给出实心背景并把内容让开状态栏。
@@ -1232,6 +1240,22 @@ private fun LoginWebviewContent(
         ) {
             TextButton(text = "关闭", onClick = onClose)
             Text(title, style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            // 授权页对 UA 敏感：设备 UA 渲染不出来时，一键换桌面 UA 重试（无需外部浏览器）
+            TextButton(
+                text = if (useDesktopUa) "UA:桌面" else "UA:设备",
+                onClick = { useDesktopUa = !useDesktopUa; reloadTick++ },
+            )
+            TextButton(
+                text = "复制诊断",
+                onClick = {
+                    val diag = "URL: " + currentUrl +
+                        "\nUA: " + (if (useDesktopUa) desktopUa else deviceUa) +
+                        "\nERR: " + lastError +
+                        "\nLOG:\n" + consoleLog
+                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("trae-login-diag", diag))
+                },
+            )
             // escape hatch: some auth pages render fine in a real browser
             TextButton(
                 text = "浏览器打开",
@@ -1250,10 +1274,19 @@ private fun LoginWebviewContent(
         }
         if (lastError.isNotEmpty()) {
             Text(
-                "页面加载失败：$lastError\n可点「浏览器打开」在外部浏览器完成授权后回来点「我已登录」。",
+                lastError,
                 style = MiuixTheme.textStyles.footnote2,
                 color = MiuixTheme.colorScheme.error,
                 modifier = Modifier.padding(horizontal = 12.dp),
+            )
+        }
+        if (consoleLog.isNotEmpty()) {
+            Text(
+                consoleLog,
+                style = MiuixTheme.textStyles.footnote2,
+                fontFamily = FontFamily.Monospace,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.padding(horizontal = 12.dp).heightIn(max = 96.dp),
             )
         }
         val webView = remember(url) {
@@ -1263,9 +1296,13 @@ private fun LoginWebviewContent(
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.databaseEnabled = true
-                // 授权页前端可能对 UA 做环境检测（mobile UA 被判「不支持的环境」
-                // 渲染空白），统一报桌面 Chrome UA（与桌面版同源）
-                settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                // 默认用设备真实 WebView UA：伪装桌面 UA 会让站点走进它没测过的分支
+                settings.userAgentString = if (useDesktopUa) desktopUa else deviceUa
+                // 授权要跨子域读 cookie，第三方 cookie 必须放行（否则登录态写不进去）
+                android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                // 移动端页面按视口宽度布局，这两项交给站点自己的 viewport
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
                 settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 // 授权页可能用 window.open / target=_blank 开登录窗口；WebView 默认不建窗，
                 // 主框架就停在空白页（这是「白屏但浏览器正常」的另一个常见成因）。
@@ -1319,18 +1356,53 @@ private fun LoginWebviewContent(
                             lastError = "${error.description} (code=${error.errorCode}) — $currentUrl"
                         }
                     }
+                    override fun onPageStarted(
+                        view: android.webkit.WebView,
+                        u: String?,
+                        favicon: android.graphics.Bitmap?,
+                    ) {
+                        super.onPageStarted(view, u, favicon)
+                        // 尽早挂错误钩子：页面 boot 阶段抛错也能抓到
+                        runCatching {
+                            view.evaluateJavascript(
+                                "window.__tcErr=[];" +
+                                    "window.addEventListener('error',function(e){window.__tcErr.push(String(e.message))});" +
+                                    "window.addEventListener('unhandledrejection',function(e){window.__tcErr.push('rej:'+String(e.reason))});",
+                                null,
+                            )
+                        }
+                    }
+
                     override fun onPageFinished(view: android.webkit.WebView, u: String?) {
                         doneLoading = true
-                        // blank-page detector: main frame finished but rendered
-                        // nothing → show a hint instead of a silent white screen
-                        if (u != null && view.title.isNullOrBlank() && view.contentHeight == 0) {
-                            lastError = "页面渲染为空（可能需要外部浏览器）— $u"
+                        // 白屏判定：主框架加载完但 body 里没有文字 = 渲染失败（把原因一并显示）
+                        runCatching {
+                            view.evaluateJavascript(
+                                "(function(){var n=document.body?document.body.innerText.length:-1;" +
+                                    "var e=(window.__tcErr||[]).slice(0,3).join(' / ');return n+'|'+e})()",
+                            ) { raw ->
+                                val s = (raw ?: "").trim().trim('"')
+                                val parts = s.split("|", limit = 2)
+                                val textLen = parts.getOrNull(0)?.toIntOrNull() ?: -1
+                                if (textLen <= 0) {
+                                    val jsErr = parts.getOrNull(1).orEmpty().trim().ifBlank { "无" }
+                                    lastError = "页面已加载但没有内容（渲染失败）。JS 报错：$jsErr"
+                                }
+                            }
                         }
                     }
                 }
                 webChromeClient = object : android.webkit.WebChromeClient() {
                     override fun onProgressChanged(view: android.webkit.WebView?, newProgress: Int) {
                         progress = newProgress
+                    }
+
+                    override fun onConsoleMessage(msg: android.webkit.ConsoleMessage?): Boolean {
+                        if (msg != null) {
+                            val line = "[" + msg.messageLevel() + "] " + msg.message() + " (" + msg.sourceId() + ":" + msg.lineNumber() + ")"
+                            consoleLog = (consoleLog + "\n" + line).trim().lines().takeLast(6).joinToString("\n")
+                        }
+                        return true
                     }
 
                     override fun onCreateWindow(
@@ -1359,6 +1431,14 @@ private fun LoginWebviewContent(
                     }
                 }
                 loadUrl(url)
+            }
+        }
+        // 切 UA 后立即重载（不动 WebView 实例，避免丢 cookie/状态）
+        LaunchedEffect(useDesktopUa, reloadTick) {
+            val target = if (useDesktopUa) desktopUa else deviceUa
+            if (webView.settings.userAgentString != target) {
+                webView.settings.userAgentString = target
+                webView.reload()
             }
         }
         AndroidView(
