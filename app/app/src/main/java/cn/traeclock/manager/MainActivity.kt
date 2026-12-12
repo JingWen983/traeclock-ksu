@@ -38,7 +38,16 @@ import top.yukonga.miuix.kmp.icon.symbol.Refresh
 import top.yukonga.miuix.kmp.icon.symbol.Settings
 import top.yukonga.miuix.kmp.symbol.Symbol
 import top.yukonga.miuix.kmp.symbol.VariableSymbol
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -190,8 +199,9 @@ fun TraeClockApp() {
         }
 
         // 底栏 footprint：胶囊高度 + 外边距 + 系统导航条 inset（FAB / 页面底部据此让位）
-        val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val barSpace = GlassNavigationBarDefaults.Height + 16.dp + navInset
+        // 底栏：悬浮胶囊（横向留边，不再贴边拉满）+ 高度收到 52dp（25dp 图标 + 11sp 标签仍放得下）
+        val navHeight = 52.dp
+        val barSpace = navHeight + 12.dp + navInset
 
         Box(Modifier.fillMaxSize().background(appBackground)) {
             top.yukonga.miuix.kmp.basic.Scaffold(
@@ -233,12 +243,28 @@ fun TraeClockApp() {
                             .fillMaxSize()
                             .layerBackdrop(backdrop)
                     ) {
-                        when {
-                            showAbout -> AboutPage()
-                            tab == 0 -> HomePage()
-                            tab == 1 -> AccountsPage()
-                            tab == 2 -> LogPage()
-                            else -> SettingsPage(onOpenAbout = { showAbout = true })
+                        // 页面切换动画：淡入 + 轻微上浮（前进从下、返回从上），关于页也走同一条
+                        val pageKey = if (showAbout) -1 else tab
+                        AnimatedContent(
+                            targetState = pageKey,
+                            modifier = Modifier.fillMaxSize(),
+                            transitionSpec = {
+                                val forward = targetState > initialState
+                                val enter = fadeIn(tween(durationMillis = 220, delayMillis = 30)) +
+                                    slideInVertically(tween(durationMillis = 260)) { h ->
+                                        if (forward) h / 26 else -h / 26
+                                    }
+                                enter togetherWith fadeOut(tween(durationMillis = 140))
+                            },
+                            label = "page",
+                        ) { key ->
+                            when (key) {
+                                -1 -> AboutPage()
+                                0 -> HomePage()
+                                1 -> AccountsPage()
+                                2 -> LogPage()
+                                else -> SettingsPage(onOpenAbout = { showAbout = true })
+                            }
                         }
                     }
                 }
@@ -255,7 +281,10 @@ fun TraeClockApp() {
                     selectedIndex = tab,
                     onSelect = { tab = it },
                     backdrop = backdrop,
-                    modifier = Modifier.align(Alignment.BottomCenter),
+                    height = navHeight,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 14.dp),
                 )
             }
         }
@@ -423,7 +452,13 @@ fun HomePage() {
                                 }
                                 Spacer(Modifier.height(2.dp))
                                 Text("积分", style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
-                                val totalTxt = snapshot?.let { "%.0f".format(it.total) } ?: "…"
+                                // 积分数字平滑过渡（刷新后从旧值滚到新值，而不是硬跳）
+                                val animTotal by animateFloatAsState(
+                                    targetValue = snapshot?.total?.toFloat() ?: 0f,
+                                    animationSpec = tween(durationMillis = 650),
+                                    label = "creditsTotal",
+                                )
+                                val totalTxt = if (snapshot == null) "…" else "%.0f".format(animTotal)
                                 Text(
                                     totalTxt,
                                     style = MiuixTheme.textStyles.title2,
@@ -882,7 +917,12 @@ fun AccountsPage() {
                         CharChip("全部", filter == null) { filter = null }
                         Apps.ALL.forEach { app -> CharChip(Apps.displayName(app), filter == app) { filter = app } }
                     }
-                    if (result.isNotEmpty()) {
+                    // 登录/导入结果卡片：出现时展开淡入，清除时收起，避免顶部内容瞬间跳动
+                    AnimatedVisibility(
+                        visible = result.isNotEmpty(),
+                        enter = fadeIn(tween(200)) + expandVertically(tween(240)),
+                        exit = fadeOut(tween(140)) + shrinkVertically(tween(200)),
+                    ) {
                         Card(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                             colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
@@ -897,7 +937,8 @@ fun AccountsPage() {
                 }
                 items(accounts, key = { it.app + it.userId }) { a ->
                     Card(
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                        // animateItem：新增/删除账号、筛选切换时卡片平滑推移而不是瞬移
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).animateItem(),
                         colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                     ) {
                         Column(Modifier.padding(start = 16.dp, bottom = 12.dp, top = 16.dp, end = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1637,7 +1678,7 @@ fun LogPage() {
                             style = MiuixTheme.textStyles.footnote2,
                             fontFamily = FontFamily.Monospace,
                             color = MiuixTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(vertical = 1.dp),
+                            modifier = Modifier.padding(vertical = 1.dp).animateItem(),
                         )
                     }
                     if (lines.isEmpty()) item {
