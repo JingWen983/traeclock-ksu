@@ -1192,6 +1192,13 @@ private fun LoginWebviewContent(
     // 子资源的失败（HTTP 4xx/5xx 与传输层 errorCode）：风控拒绝时表现为
     // 「页面白 + Network request failed」，这里是罪证
     var failures by remember(url) { mutableStateOf(listOf<String>()) }
+    // 页面自己报的「被拒 URL」（JS 里 fetch/XHR 失败时记下的完整 URL）——风控拒绝时
+    var jsFails by remember(url) { mutableStateOf(listOf<String>()) }
+    // WebView 实际去过的 host（含子资源），用来对照到底是哪个域被拦
+    var hostsSeen by remember(url) { mutableStateOf(listOf<String>()) }
+    // 401/403 常见于 WAF：先访问站点首页拿 cookie，再回登录页重试一次（只重试一次）
+    var warmRetried by remember(url) { mutableStateOf(false) }
+    var pendingRetry by remember(url) { mutableStateOf<String?>(null) }
     // UA 三档：默认用「不带 wv 标记的 Chrome 手机 UA」。WebView 默认 UA 里带 "; wv)"，
     // 字节的风控 SDK 见到 wv 会直接判成非浏览器环境（白屏 + Network request failed）。
     var uaMode by remember(url) { mutableIntStateOf(0) }
@@ -1217,6 +1224,8 @@ private fun LoginWebviewContent(
         "\nUA: " + currentUa() +
         "\nERR: " + lastError.ifBlank { "无" } +
         "\nFAIL: " + (if (failures.isEmpty()) "无" else failures.joinToString(" ; ")) +
+        "\nJS拒绝: " + (if (jsFails.isEmpty()) "无" else jsFails.joinToString(" ; ")) +
+        "\nHOSTS: " + (if (hostsSeen.isEmpty()) "无" else hostsSeen.joinToString(", ")) +
         "\nLOG:\n" + consoleLog
 
     // Dialog 窗口默认透明 + WebView 白底，首帧合成会闪；给实心底色并让开系统栏。
@@ -1298,6 +1307,20 @@ private fun LoginWebviewContent(
                         return false
                     }
 
+                    // 记录 WebView 实际请求过的 host（含子资源）：和 JS 拒绝列表对照，
+                    // 就能看出是哪个域被拦（DNS 污染 / 风控）
+                    override fun shouldInterceptRequest(
+                        view: android.webkit.WebView,
+                        request: android.webkit.WebResourceRequest,
+                    ): android.webkit.WebResourceResponse? {
+                        val h = request.url.host
+                        if (h != null && !request.isForMainFrame) {
+                            val seen = hostsSeen
+                            if (!seen.contains(h)) hostsSeen = (seen + h).takeLast(10)
+                        }
+                        return null
+                    }
+
                     override fun onReceivedHttpError(
                         view: android.webkit.WebView,
                         request: android.webkit.WebResourceRequest,
@@ -1305,6 +1328,16 @@ private fun LoginWebviewContent(
                     ) {
                         if (request.isForMainFrame) {
                             lastError = "HTTP " + errorResponse.statusCode + " — " + request.url
+                            // 401/403：先访问站点首页拿会话 cookie，再回来重试一次
+                            val code = errorResponse.statusCode
+                            if ((code == 401 || code == 403) && !warmRetried) {
+                                val host = request.url.host
+                                if (host != null) {
+                                    warmRetried = true
+                                    pendingRetry = request.url.toString()
+                                    view.loadUrl(request.url.scheme + "://" + host + "/")
+                                }
+                            }
                         } else {
                             // 子资源失败也记下来：白屏多半是这些 API 被拒
                             val host = request.url.host ?: "?"
@@ -1337,12 +1370,24 @@ private fun LoginWebviewContent(
                         doneLoading = false
                         lastError = ""
                         failures = listOf()
-                        // 尽早挂错误钩子：页面 boot 阶段抛错也能抓到
+                        jsFails = listOf()
+                        hostsSeen = listOf()
+                        // 尽早挂钩子：页面 boot 阶段抛错也能抓到；同时包一层 fetch/XHR，
+                        // 把「失败的那个 URL」记下来（JS 只报 Network request failed，没 URL）
                         runCatching {
                             view.evaluateJavascript(
                                 "window.__tcErr=[];" +
+                                    "window.__tcNetFail=[];" +
                                     "window.addEventListener('error',function(e){window.__tcErr.push(String(e.message))});" +
-                                    "window.addEventListener('unhandledrejection',function(e){window.__tcErr.push('rej:'+String(e.reason))});",
+                                    "window.addEventListener('unhandledrejection',function(e){window.__tcErr.push('rej:'+String(e.reason))});" +
+                                    "(function(){try{var of=window.fetch;if(of){window.fetch=function(i){var u=(typeof i==='string')?i:((i&&i.url)||'');" +
+                                    "return of.apply(this,arguments).catch(function(e){try{window.__tcNetFail.push(String(u).slice(0,120)+' :: fetch '+(e&&e.message||e));}catch(x){}throw e;});};}}catch(e){}" +
+                                    "try{var oo=XMLHttpRequest.prototype.open,os=XMLHttpRequest.prototype.send;" +
+                                    "XMLHttpRequest.prototype.open=function(m,u){this.__tcU=u;return oo.apply(this,arguments);};" +
+                                    "XMLHttpRequest.prototype.send=function(){var x=this;" +
+                                    "x.addEventListener('error',function(){try{window.__tcNetFail.push(String(x.__tcU).slice(0,120)+' :: xhr error');}catch(e){}});" +
+                                    "x.addEventListener('loadend',function(){try{if(x.status===0){window.__tcNetFail.push(String(x.__tcU).slice(0,120)+' :: xhr status0');}}catch(e){}});" +
+                                    "return os.apply(this,arguments);};}catch(e){}})();",
                                 null,
                             )
                         }
@@ -1350,19 +1395,32 @@ private fun LoginWebviewContent(
 
                     override fun onPageFinished(view: android.webkit.WebView, u: String?) {
                         doneLoading = true
+                        // 首页暖场完成后回到原来的登录 URL（与当前 URL 不同才跳）
+                        val retry = pendingRetry
+                        if (retry != null && retry != u) {
+                            pendingRetry = null
+                            view.loadUrl(retry)
+                            return
+                        }
                         // 白屏判定：主框架加载完但 body 里没有文字 = 渲染失败
                         runCatching {
                             view.evaluateJavascript(
                                 "(function(){var n=document.body?document.body.innerText.length:-1;" +
-                                    "var e=(window.__tcErr||[]).slice(0,3).join(' / ');return n+'|'+e})()",
+                                    "var e=(window.__tcErr||[]).slice(0,3).join(' / ');" +
+                                    "var f=(window.__tcNetFail||[]).slice(0,4).join(' / ');" +
+                                    "return n+'|'+e+'|'+f})()",
                             ) { raw ->
                                 val s = (raw ?: "").trim().trim('"')
-                                val parts = s.split("|", limit = 2)
+                                val parts = s.split("|", limit = 3)
                                 val textLen = parts.getOrNull(0)?.toIntOrNull() ?: -1
+                                val netFails = parts.getOrNull(2).orEmpty().split(" / ")
+                                    .map { it.trim() }.filter { it.isNotEmpty() }
+                                if (netFails.isNotEmpty()) jsFails = netFails.takeLast(4)
                                 if (textLen <= 0) {
                                     val jsErr = parts.getOrNull(1).orEmpty().trim().ifBlank { "无" }
                                     val http = if (failures.isEmpty()) "" else "；失败请求：" + failures.joinToString(", ")
-                                    lastError = "页面已加载但没有内容（渲染失败）。JS 报错：" + jsErr + http
+                                    val net = if (jsFails.isEmpty()) "" else "；JS 拒绝：" + jsFails.joinToString(", ")
+                                    lastError = "页面已加载但没有内容（渲染失败）。JS 报错：" + jsErr + http + net
                                 }
                             }
                         }
@@ -1420,6 +1478,25 @@ private fun LoginWebviewContent(
             factory = { webView },
             modifier = Modifier.weight(1f).fillMaxWidth().background(MiuixTheme.colorScheme.surface),
         )
+        // 豆包登录页被风控 SDK 卡死时，它自己在 extra_login_methods 里给的替代入口是
+        // 「使用 TRAE 账号登录」（console.enterprise.trae.cn），这里直接摆到页面上
+        if (currentUrl.contains("accounts.doubao.com")) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "豆包页加载不出来？",
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    text = "改用 TRAE 账号登录",
+                    onClick = { webView.loadUrl("https://console.enterprise.trae.cn/login") },
+                )
+            }
+        }
         if (lastError.isNotEmpty()) {
             Text(
                 lastError,
@@ -1451,6 +1528,8 @@ private fun LoginWebviewContent(
                 }
                 Text(
                     "FAIL: " + (if (failures.isEmpty()) "无" else failures.joinToString(" ; ")) + "\n" +
+                        "JS拒绝: " + (if (jsFails.isEmpty()) "无" else jsFails.joinToString(" ; ")) + "\n" +
+                        "HOSTS: " + (if (hostsSeen.isEmpty()) "无" else hostsSeen.joinToString(", ")) + "\n" +
                         consoleLog.ifBlank { "（暂无 console 输出）" },
                     style = MiuixTheme.textStyles.footnote2,
                     fontFamily = FontFamily.Monospace,
