@@ -1187,25 +1187,45 @@ private fun LoginWebviewContent(
     onOpenInBrowser: (String) -> Unit,
     onWbFinish: () -> Unit,
 ) {
-    val isTrae = title.startsWith("Trae")
     val isWb = title.startsWith("WorkBuddy")
     val context = RootCtlAppContextHolder.context
     var progress by remember(url) { mutableStateOf(0) }
     var doneLoading by remember(url) { mutableStateOf(false) }
-    // diagnostics for blank pages: surface the last failed URL + error
     var lastError by remember(url) { mutableStateOf("") }
     var currentUrl by remember(url) { mutableStateOf(url) }
-    // 诊断：把页面自己的 console / 未捕获错误抓上来，白屏时不用猜
     var consoleLog by remember(url) { mutableStateOf("") }
-    // UA 开关：授权页对 UA 敏感，默认设备真实 UA，可一键切桌面 UA 重试
-    var useDesktopUa by remember(url) { mutableStateOf(false) }
-    // 用来强制重建 WebView（切 UA / 重载）
+    // 诊断默认收起：以前日志常驻并占掉大半个页面，登录表单根本没地方显示（用户反馈）
+    var showDiag by remember(url) { mutableStateOf(false) }
+    // 子资源 4xx/5xx：风控拒绝时表现为「页面白 + Network request failed」，这里是罪证
+    var httpErrors by remember(url) { mutableStateOf(listOf<String>()) }
+    // UA 三档：默认用「不带 wv 标记的 Chrome 手机 UA」。WebView 默认 UA 里带 "; wv)"，
+    // 字节的风控 SDK 见到 wv 会直接判成非浏览器环境（白屏 + Network request failed）。
+    var uaMode by remember(url) { mutableIntStateOf(0) }
     var reloadTick by remember(url) { mutableIntStateOf(0) }
     val deviceUa = remember(url) { android.webkit.WebSettings.getDefaultUserAgent(context) }
-    val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    val chromeMobileUa =
+        "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/126.0.0.0 Mobile Safari/537.36"
+    val desktopUa =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/126.0.0.0 Safari/537.36"
+    val uaLabel = when (uaMode) {
+        0 -> "UA:Chrome手机"
+        1 -> "UA:设备原样"
+        else -> "UA:桌面"
+    }
+    fun currentUa(): String = when (uaMode) {
+        0 -> chromeMobileUa
+        1 -> deviceUa
+        else -> desktopUa
+    }
+    fun diagText(): String = "URL: " + currentUrl +
+        "\nUA: " + currentUa() +
+        "\nERR: " + lastError.ifBlank { "无" } +
+        "\nHTTP: " + (if (httpErrors.isEmpty()) "正常" else httpErrors.joinToString(" ; ")) +
+        "\nLOG:\n" + consoleLog
 
-    // 不透明底色 + 系统栏避让：Dialog 窗口默认透明，WebView 白底在合成首帧会
-    // 闪一下（用户反馈「登录时网页闪屏」）。给出实心背景并把内容让开状态栏。
+    // Dialog 窗口默认透明 + WebView 白底，首帧合成会闪；给实心底色并让开系统栏。
     Column(
         Modifier
             .fillMaxSize()
@@ -1214,37 +1234,25 @@ private fun LoginWebviewContent(
             .navigationBarsPadding(),
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(text = "关闭", onClick = onClose)
-            Text(title, style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            // 授权页对 UA 敏感：设备 UA 渲染不出来时，一键换桌面 UA 重试（无需外部浏览器）
-            TextButton(
-                text = if (useDesktopUa) "UA:桌面" else "UA:设备",
-                onClick = { useDesktopUa = !useDesktopUa; reloadTick++ },
+            Text(
+                title,
+                style = MiuixTheme.textStyles.body2,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
             )
-            TextButton(
-                text = "复制诊断",
-                onClick = {
-                    val diag = "URL: " + currentUrl +
-                        "\nUA: " + (if (useDesktopUa) desktopUa else deviceUa) +
-                        "\nERR: " + lastError +
-                        "\nLOG:\n" + consoleLog
-                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("trae-login-diag", diag))
-                },
-            )
-            // escape hatch: some auth pages render fine in a real browser
-            TextButton(
-                text = "浏览器打开",
-                // 交给系统浏览器，并在应用侧起 17388 监听把回调接住（WebView 白屏时的出路）
-                onClick = { onOpenInBrowser(currentUrl) },
-            )
-            if (isWb) {
-                TextButton(text = "我已登录", onClick = { onWbFinish() })
-            }
+            // 三档循环切换 UA；切完立刻重载（复用同一个 WebView，cookie 不丢）
+            TextButton(text = uaLabel, onClick = { uaMode = (uaMode + 1) % 3; reloadTick++ })
+            TextButton(text = if (showDiag) "收起诊断" else "诊断", onClick = { showDiag = !showDiag })
+            TextButton(text = "浏览器", onClick = { onOpenInBrowser(currentUrl) })
+        }
+        if (isWb) {
+            TextButton(text = "我已登录", onClick = { onWbFinish() }, modifier = Modifier.fillMaxWidth())
         }
         if (!doneLoading) {
             LinearProgressIndicator(
@@ -1252,57 +1260,38 @@ private fun LoginWebviewContent(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        if (lastError.isNotEmpty()) {
-            Text(
-                lastError,
-                style = MiuixTheme.textStyles.footnote2,
-                color = MiuixTheme.colorScheme.error,
-                modifier = Modifier.padding(horizontal = 12.dp),
-            )
-        }
-        if (consoleLog.isNotEmpty()) {
-            Text(
-                consoleLog,
-                style = MiuixTheme.textStyles.footnote2,
-                fontFamily = FontFamily.Monospace,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                modifier = Modifier.padding(horizontal = 12.dp).heightIn(max = 96.dp),
-            )
-        }
         val webView = remember(url) {
             android.webkit.WebView(context).apply {
-                // 先给 WebView 一个实心底色，避免首帧上屏前透出下层（闪屏）
                 setBackgroundColor(android.graphics.Color.WHITE)
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.databaseEnabled = true
-                // 默认用设备真实 WebView UA：伪装桌面 UA 会让站点走进它没测过的分支
-                settings.userAgentString = if (useDesktopUa) desktopUa else deviceUa
-                // 授权要跨子域读 cookie，第三方 cookie 必须放行（否则登录态写不进去）
-                android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                // 移动端页面按视口宽度布局，这两项交给站点自己的 viewport
+                settings.userAgentString = currentUa()
                 settings.useWideViewPort = true
                 settings.loadWithOverviewMode = true
                 settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                // 授权页可能用 window.open / target=_blank 开登录窗口；WebView 默认不建窗，
-                // 主框架就停在空白页（这是「白屏但浏览器正常」的另一个常见成因）。
                 settings.setSupportMultipleWindows(true)
                 settings.javaScriptCanOpenWindowsAutomatically = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
+                // 登录要跨子域读写 cookie：第三方 cookie 必须放行，并立刻落盘
+                val cm = android.webkit.CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(this, true)
+                cm.flush()
                 webViewClient = object : android.webkit.WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: android.webkit.WebView,
                         request: android.webkit.WebResourceRequest,
                     ): Boolean {
                         val u = request.url
-                        // Trae: intercept the loopback redirect — trae-callback
-                        // accepts the full URL verbatim (same finish path as trae-wait).
+                        // looopback 回调 = Trae 登录成功，交给 trae-callback 落库
                         if (u.host == "127.0.0.1" || u.host == "localhost") {
                             onTraeCallback(u.toString())
                             view.stopLoading()
                             return true
                         }
-                        // non-http(s) schemes (weixin:// etc.) cannot render in a
-                        // webview — hand them to the system
+                        // weixin:// 之类的非 http(s) 交给系统
                         if (u.scheme != "https" && u.scheme != "http") {
                             runCatching {
                                 context.startActivity(
@@ -1315,14 +1304,19 @@ private fun LoginWebviewContent(
                         currentUrl = u.toString()
                         return false
                     }
+
                     override fun onReceivedHttpError(
                         view: android.webkit.WebView,
                         request: android.webkit.WebResourceRequest,
                         errorResponse: android.webkit.WebResourceResponse,
                     ) {
-                        // 主框架 4xx/5xx 也是白屏来源（风控拒绝时常见）
                         if (request.isForMainFrame) {
-                            lastError = "HTTP ${errorResponse.statusCode} — ${request.url}"
+                            lastError = "HTTP " + errorResponse.statusCode + " — " + request.url
+                        } else {
+                            // 子资源失败也记下来：白屏多半是这些 API 被拒
+                            val host = request.url.host ?: "?"
+                            val entry = host + " " + errorResponse.statusCode
+                            httpErrors = (httpErrors + entry).distinct().takeLast(4)
                         }
                     }
 
@@ -1331,17 +1325,20 @@ private fun LoginWebviewContent(
                         request: android.webkit.WebResourceRequest,
                         error: android.webkit.WebResourceError,
                     ) {
-                        // only surface main-frame failures (favicon 404s are noise)
                         if (request.isForMainFrame) {
-                            lastError = "${error.description} (code=${error.errorCode}) — $currentUrl"
+                            lastError = error.description + " (code=" + error.errorCode + ") — " + currentUrl
                         }
                     }
+
                     override fun onPageStarted(
                         view: android.webkit.WebView,
                         u: String?,
                         favicon: android.graphics.Bitmap?,
                     ) {
                         super.onPageStarted(view, u, favicon)
+                        doneLoading = false
+                        lastError = ""
+                        httpErrors = listOf()
                         // 尽早挂错误钩子：页面 boot 阶段抛错也能抓到
                         runCatching {
                             view.evaluateJavascript(
@@ -1355,7 +1352,7 @@ private fun LoginWebviewContent(
 
                     override fun onPageFinished(view: android.webkit.WebView, u: String?) {
                         doneLoading = true
-                        // 白屏判定：主框架加载完但 body 里没有文字 = 渲染失败（把原因一并显示）
+                        // 白屏判定：主框架加载完但 body 里没有文字 = 渲染失败
                         runCatching {
                             view.evaluateJavascript(
                                 "(function(){var n=document.body?document.body.innerText.length:-1;" +
@@ -1366,7 +1363,8 @@ private fun LoginWebviewContent(
                                 val textLen = parts.getOrNull(0)?.toIntOrNull() ?: -1
                                 if (textLen <= 0) {
                                     val jsErr = parts.getOrNull(1).orEmpty().trim().ifBlank { "无" }
-                                    lastError = "页面已加载但没有内容（渲染失败）。JS 报错：$jsErr"
+                                    val http = if (httpErrors.isEmpty()) "" else "；失败请求：" + httpErrors.joinToString(", ")
+                                    lastError = "页面已加载但没有内容（渲染失败）。JS 报错：" + jsErr + http
                                 }
                             }
                         }
@@ -1379,7 +1377,7 @@ private fun LoginWebviewContent(
 
                     override fun onConsoleMessage(msg: android.webkit.ConsoleMessage?): Boolean {
                         if (msg != null) {
-                            val line = "[" + msg.messageLevel() + "] " + msg.message() + " (" + msg.sourceId() + ":" + msg.lineNumber() + ")"
+                            val line = "[" + msg.messageLevel() + "] " + msg.message()
                             consoleLog = (consoleLog + "\n" + line).trim().lines().takeLast(6).joinToString("\n")
                         }
                         return true
@@ -1391,8 +1389,6 @@ private fun LoginWebviewContent(
                         isUserGesture: Boolean,
                         resultMsg: android.os.Message?,
                     ): Boolean {
-                        // 直接把 transport 指回当前 WebView 会递归；用一个一次性隐藏 WebView
-                        // 接住新窗口的首个 URL，再交给主 WebView 导航。
                         val opener = view ?: return false
                         val bridge = android.webkit.WebView(opener.context)
                         bridge.webViewClient = object : android.webkit.WebViewClient() {
@@ -1413,19 +1409,60 @@ private fun LoginWebviewContent(
                 loadUrl(url)
             }
         }
-        // 切 UA 后立即重载（不动 WebView 实例，避免丢 cookie/状态）
-        LaunchedEffect(useDesktopUa, reloadTick) {
-            val target = if (useDesktopUa) desktopUa else deviceUa
+        // 切 UA 后立刻重载（不动实例，保留 cookie/登录态）
+        LaunchedEffect(uaMode, reloadTick) {
+            val target = currentUa()
             if (webView.settings.userAgentString != target) {
                 webView.settings.userAgentString = target
-                webView.reload()
             }
+            webView.reload()
         }
+        // 登录页拿满剩余高度：以前 fillMaxSize 在 Column 里会溢出，页面被上方日志挤没
         AndroidView(
             factory = { webView },
-            // 底色兜住 WebView 首帧（Dialog 窗口透明 + WebView 白底切换时会闪）
-            modifier = Modifier.fillMaxSize().background(MiuixTheme.colorScheme.surface),
+            modifier = Modifier.weight(1f).fillMaxWidth().background(MiuixTheme.colorScheme.surface),
         )
+        if (lastError.isNotEmpty()) {
+            Text(
+                lastError,
+                style = MiuixTheme.textStyles.footnote2,
+                color = MiuixTheme.colorScheme.error,
+                maxLines = 3,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+        }
+        if (showDiag) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .background(MiuixTheme.colorScheme.surfaceContainer)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("诊断", style = MiuixTheme.textStyles.footnote2, modifier = Modifier.weight(1f))
+                    TextButton(
+                        text = "复制",
+                        onClick = {
+                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                as? android.content.ClipboardManager
+                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("trae-login-diag", diagText()))
+                        },
+                    )
+                }
+                Text(
+                    "HTTP: " + (if (httpErrors.isEmpty()) "正常" else httpErrors.joinToString(" ; ")) + "\n" +
+                        consoleLog.ifBlank { "（暂无 console 输出）" },
+                    style = MiuixTheme.textStyles.footnote2,
+                    fontFamily = FontFamily.Monospace,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 8,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 128.dp)
+                        .verticalScroll(rememberScrollState()),
+                )
+            }
+        }
         DisposableEffect(url) {
             onDispose { webView.destroy() }
         }
