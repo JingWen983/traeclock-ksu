@@ -200,6 +200,7 @@ fun TraeClockApp() {
 
         // 底栏 footprint：胶囊高度 + 外边距 + 系统导航条 inset（FAB / 页面底部据此让位）
         // 底栏：悬浮胶囊（横向留边，不再贴边拉满）+ 高度收到 52dp（25dp 图标 + 11sp 标签仍放得下）
+        val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val navHeight = 52.dp
         val barSpace = navHeight + 12.dp + navInset
 
