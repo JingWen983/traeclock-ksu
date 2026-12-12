@@ -1031,6 +1031,21 @@ fun AccountsPage() {
                         Triple("Trae", "应用内登录") { startFlow(Apps.TRAE) },
                         Triple("Trae", "浏览器授权（应用内白屏时用这个）") { startBrowserFlow() },
                         Triple("Trae", "粘贴 JWT 登录（不经过网页）") { showJwtDialog = true },
+                        Triple("Trae", "从本机 Trae 应用导入（免网页）") {
+                            result = "正在扫描本机 Trae 客户端数据…"
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) { RootCtl.traeImportLocal() }
+                                val obj = res.json()
+                                result = if (obj?.get("ok")?.asBoolean == true) {
+                                    refresh()
+                                    val uid = obj["user_id"]?.asString ?: "?"
+                                    val src = obj["source"]?.asString?.substringAfterLast('/') ?: "-"
+                                    "✅ 已从本机 Trae 客户端导入：$uid（凭证文件 $src）"
+                                } else {
+                                    "⚠️ " + (obj?.get("error")?.asString ?: res.stdout.takeLast(200))
+                                }
+                            }
+                        },
                         Triple("WorkBuddy", "扫码 / 网页登录") { startFlow(Apps.WB) },
                     ).forEach { (label, hint, action) ->
                         Row(

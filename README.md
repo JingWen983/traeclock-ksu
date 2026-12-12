@@ -30,6 +30,8 @@
 - **WorkBuddy / CodeBuddy**（codebuddy.cn）：双域名探测、已签容错、401 刷新一次重试、上游失败详情（error/error_description）透传、奖励宽容解析 + 余额差值兜底、机器/会话双指纹、扫码 OAuth（copilot.tencent.com state 流）
 - **豆包**：桌面端 cookie 解密功能**不可移植**，未包含。
 
+> **v0.5.40**：**免网页登录——直接读本机 Trae 客户端的登录态**。新增 `trae-import-local`：root 扫 `/data/data/*trae*`、`/data/user/0/*trae*`、`/sdcard/Android/data/*trae*`，从 shared_prefs / files / databases 里抓 `eyJ...` 形状的 JWT（跳过 >8 MiB 的文件、按 token 去重、按剩余有效期排序），取期限最长的一条直接建账号（复用 `add_trae_jwt`：含 `refresh_token_invalid=false`、清冷却）。手机上的 Trae 客户端已登录 → 账号页点「从本机 Trae 应用导入」即可，完全不经过那个被风控卡死的授权页。CLI 也支持显式目录 `trae-import-local <dir>` 便于排查。
+>
 > **v0.5.39**：登录页三件事。① **JS 层抓「被拒的具体 URL」**——在页面里包一层 `fetch`/`XMLHttpRequest`，失败时把 URL + 原因记进 `window.__tcNetFail`，页面加载完读回来放进诊断的 `JS拒绝` 行（之前 JS 只报 `Network request failed`，没有 URL）；同时用 `shouldInterceptRequest` 记下 WebView 真去过的 `HOSTS`。② **401/403 自动暖场重试一次**：主框架被 WAF 拒时先访问站点首页拿会话 cookie，再回原登录 URL（WorkBuddy 的 `www.codebuddy.cn 401` 走这条）。③ 豆包页卡住时给替代入口：页面下方直接出现「改用 TRAE 账号登录」→ `console.enterprise.trae.cn/login`（豆包自己在 `extra_login_methods` 里给的那条）。
 >
 > **v0.5.38**：应用内登录页再收拾一轮。① 顶栏只留「关闭 / 标题 / 诊断 / 浏览器」，**UA 三档挪进诊断面板**（切完自动重载），标题不再被按钮挤掉。② 诊断条目改名 `FAIL`，现在同时记录**子资源传输层失败**（host + `netErr=errorCode`，DNS/TLS/连接被拒）和 HTTP 4xx/5xx——之前只记 HTTP 码，JS 里的 `Network request failed` 对不上号；白屏判定会直接带上这些失败项。③ 清掉删除自绘视觉层后遗留的 7 个无用 import（`defaultMinSize`/`pointerInput`/`detectTapGestures`/`async`/`Icon`/`IconButton`/`onGloballyPositioned`）。

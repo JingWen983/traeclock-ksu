@@ -14,6 +14,7 @@
 //!   trae-login-url              — start a Trae OAuth session → {url, state}
 //!   trae-callback <url>         — finish a Trae OAuth login from the callback
 //!   trae-add-jwt <jwt> [name]   — 直接粘贴 Trae JWT 建账号（不经过网页授权，v0.5.35）
+//!   trae-import-local [dir...]  — 从本机 Trae 客户端数据里直接导入 JWT（v0.5.40）
 //!   trae-refresh <uid>          — force refresh one Trae account
 //!   wb-start <name?>            — WorkBuddy OAuth: state → {state, auth_url}
 //!   wb-poll <state>             — WorkBuddy OAuth: poll once → token if done
@@ -66,6 +67,7 @@ fn main() {
         Some("trae-wait") => cmd_trae_wait(args.get(1).map(|s| s.as_str())),
         Some("trae-callback") => cmd_trae_callback(&store, args.get(1).map(|s| s.as_str())),
         Some("trae-add-jwt") => cmd_trae_add_jwt(&store, &args[1..]),
+        Some("trae-import-local") => cmd_trae_import_local(&store, &args[1..]),
         Some("trae-refresh") => cmd_trae_refresh(&store, args.get(1).map(String::as_str)),
         Some("wb-start") => cmd_wb_start(&store),
         Some("wb-poll") => cmd_wb_poll(&store, args.get(1).map(String::as_str)),
@@ -81,7 +83,7 @@ fn main() {
 fn print_usage() {
     eprintln!(
         "usage: traeclockctl <status|accounts|add|remove|enable|disable|run-now|config|log|checkin-log|clean-logs|\
-trae-login-url|trae-callback|trae-add-jwt|trae-refresh|wb-start|wb-poll|clear-cooldown|credits|credit-diffs|debug-credits|daemon-pid> [args]"
+trae-login-url|trae-callback|trae-add-jwt|trae-import-local|trae-refresh|wb-start|wb-poll|clear-cooldown|credits|credit-diffs|debug-credits|daemon-pid> [args]"
     );
 }
 
@@ -300,7 +302,69 @@ fn cmd_trae_add_jwt(store: &Store, args: &[String]) -> i32 {
         })),
         Err(e) => err_json(e),
     }
-}fn merge_account(a: &mut Account, v: &serde_json::Value, app: &str, now: &str) {
+}
+
+/// v0.5.40：从本机已登录的 Trae 客户端数据里直接捞 JWT —— 完全不经过网页。
+/// 授权页在 WebView 里被风控拦死时，这是唯一「点一下就能用」的路。
+fn cmd_trae_import_local(store: &Store, args: &[String]) -> i32 {
+    let explicit: Vec<std::path::PathBuf> = args
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    let used_default_roots = explicit.is_empty();
+    let roots = if used_default_roots { default_app_roots() } else { explicit };
+    if roots.is_empty() {
+        return err_json(
+            "没找到本机 Trae 客户端的应用目录（/data/data/*trae*、/sdcard/Android/data/*trae*）。\
+             确认已安装并登录过 Trae 客户端，或改用「粘贴 JWT」登录。"
+                .into(),
+        );
+    }
+    let hits = tc_core::token_import::scan_roots(
+        &roots,
+        tc_core::token_import::DEFAULT_MAX_FILE_BYTES,
+    );
+    let Some(best) = hits.first() else {
+        return err_json(format!(
+            "扫了 {} 个应用目录，没找到可用的 Trae JWT（客户端可能没登录过，或凭证被加密）",
+            roots.len()
+        ));
+    };
+    match store.add_trae_jwt(&best.jwt, None) {
+        Ok((user_id, exp_hours, cleared)) => ok_json(serde_json::json!({
+            "ok": true,
+            "user_id": user_id,
+            "expires_in_hours": exp_hours,
+            "cooldowns_cleared": cleared,
+            "candidates": hits.len(),
+            "source": best.source,
+            "scanned_app_dirs": roots.len(),
+            "used_default_roots": used_default_roots
+        })),
+        Err(e) => err_json(e),
+    }
+}
+
+/// 包名猜不出来，就把 /data/data、/data/user/0、/sdcard/Android/data 里名字带 trae 的都扫一遍
+/// （排除本模块自己的 manager 包）。
+fn default_app_roots() -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for base in ["/data/data", "/data/user/0", "/sdcard/Android/data"] {
+        let Ok(rd) = std::fs::read_dir(base) else { continue };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let is_trae = name.contains("trae") && !name.contains("traeclock");
+            if is_trae && entry.path().is_dir() && !out.contains(&entry.path()) {
+                out.push(entry.path());
+            }
+        }
+    }
+    out
+}
+
+fn merge_account(a: &mut Account, v: &serde_json::Value, app: &str, now: &str) {
     let dig = |keys: &[&str]| {
         tc_core::envelope::dig(v, keys).and_then(|x| x.as_str()).map(String::from)
     };

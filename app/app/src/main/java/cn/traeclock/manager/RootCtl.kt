@@ -136,6 +136,9 @@ object RootCtl {
     fun traeAddJwt(jwt: String, name: String = ""): CtlResult =
         if (name.isBlank()) call("trae-add-jwt", jwt) else call("trae-add-jwt", jwt, name)
 
+    /** 从本机已登录的 Trae 客户端数据里直接导入 JWT（免网页，root 读 /data/data/*trae*）。 */
+    fun traeImportLocal(): CtlResult = callLong("trae-import-local")
+
     fun traeRefresh(uid: String): CtlResult = call("trae-refresh", uid)
 
     fun wbStart(): JsonObject? = call("wb-start").json()
