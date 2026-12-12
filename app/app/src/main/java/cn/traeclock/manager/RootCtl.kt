@@ -139,6 +139,9 @@ object RootCtl {
     /** 从本机已登录的 Trae 客户端数据里直接导入 JWT（免网页，root 读 data/data 下带 trae 的包）。 */
     fun traeImportLocal(): CtlResult = callLong("trae-import-local")
 
+    /** 导入自检：只报「扫了哪些目录/进程、读不读得动」，不返回 token。 */
+    fun traeImportProbe(): CtlResult = callLong("trae-import-probe")
+
     fun traeRefresh(uid: String): CtlResult = call("trae-refresh", uid)
 
     fun wbStart(): JsonObject? = call("wb-start").json()

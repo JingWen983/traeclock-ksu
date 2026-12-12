@@ -68,6 +68,7 @@ fn main() {
         Some("trae-callback") => cmd_trae_callback(&store, args.get(1).map(|s| s.as_str())),
         Some("trae-add-jwt") => cmd_trae_add_jwt(&store, &args[1..]),
         Some("trae-import-local") => cmd_trae_import_local(&store, &args[1..]),
+        Some("trae-import-probe") => cmd_trae_import_probe(&store, &args[1..]),
         Some("trae-refresh") => cmd_trae_refresh(&store, args.get(1).map(String::as_str)),
         Some("wb-start") => cmd_wb_start(&store),
         Some("wb-poll") => cmd_wb_poll(&store, args.get(1).map(String::as_str)),
@@ -83,7 +84,7 @@ fn main() {
 fn print_usage() {
     eprintln!(
         "usage: traeclockctl <status|accounts|add|remove|enable|disable|run-now|config|log|checkin-log|clean-logs|\
-trae-login-url|trae-callback|trae-add-jwt|trae-import-local|trae-refresh|wb-start|wb-poll|clear-cooldown|credits|credit-diffs|debug-credits|daemon-pid> [args]"
+trae-login-url|trae-callback|trae-add-jwt|trae-import-local|trae-import-probe|trae-refresh|wb-start|wb-poll|clear-cooldown|credits|credit-diffs|debug-credits|daemon-pid> [args]"
     );
 }
 
@@ -369,6 +370,79 @@ fn cmd_trae_import_local(store: &Store, args: &[String]) -> i32 {
         }
         Err(e) => err_json(e),
     }
+}
+
+/// 见 cmd_trae_import_probe
+
+/// v0.5.44：导入自检 —— 只回答「扫了哪些目录 / 哪些进程、读不读得动、为什么读不到」，
+/// 不返回 token 本身。给真机排查用：pids_matched > 0 但 mem != ok 就是 SELinux 拦在读上。
+fn cmd_trae_import_probe(_store: &Store, args: &[String]) -> i32 {
+    let explicit: Vec<std::path::PathBuf> = args
+        .iter()
+        .filter(|s| !s.starts_with("--"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    let roots = if explicit.is_empty() { default_app_roots() } else { explicit };
+    let dirs = tc_core::token_import::probe_roots(&roots, tc_core::token_import::DEFAULT_MAX_FILE_BYTES);
+    let all = args.iter().any(|a| a == "--all");
+    let matchers: Vec<String> = if all {
+        Vec::new()
+    } else {
+        vec!["trae".to_string(), "codebuddy".to_string(), "workbuddy".to_string()]
+    };
+    let procs = tc_core::proc_import::probe_proc_root(&tc_core::proc_import::proc_root(), &matchers);
+    let selinux = std::fs::read_to_string("/sys/fs/selinux/enforce")
+        .ok()
+        .map(|s| s.trim().to_string());
+    let dirs_json: Vec<serde_json::Value> = dirs
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "path": d.path,
+                "exists": d.exists,
+                "files": d.files,
+                "bytes": d.bytes,
+                "hits": d.hits,
+                "error": d.error,
+            })
+        })
+        .collect();
+    let procs_json: Vec<serde_json::Value> = procs
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "pid": p.pid,
+                "cmdline": p.cmdline.chars().take(120).collect::<String>(),
+                "matched": p.matched,
+                "mem": p.mem,
+                "regions": p.regions,
+                "bytes": p.bytes,
+            })
+        })
+        .collect();
+    let uid = proc_uid();
+    ok_json(serde_json::json!({
+        "ok": true,
+        "uid": uid,
+        "selinux_enforce": selinux,
+        "app_root_count": roots.len(),
+        "app_dirs": dirs_json,
+        "process_matched": procs_json.iter().filter(|p| p["matched"] == true).count(),
+        "processes": procs_json,
+    }))
+}
+
+fn proc_uid() -> i64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+        })
+        .unwrap_or(-1)
 }
 
 /// 包名猜不出来，就把 /data/data、/data/user/0、/sdcard/Android/data 里名字带 trae 的都扫一遍

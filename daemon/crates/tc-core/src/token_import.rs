@@ -174,3 +174,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// 目录探测结果：不看内容，只回答「这个目录到底能不能读、读了多少」。
+#[derive(Debug, Clone)]
+pub struct DirProbe {
+    pub path: String,
+    pub exists: bool,
+    pub files: usize,
+    pub bytes: u64,
+    pub hits: usize,
+    pub error: String,
+}
+
+/// 对每个根目录做一次「可读性体检」，用于真机排查（不返回 token 本身）。
+pub fn probe_roots(roots: &[PathBuf], max_bytes: u64) -> Vec<DirProbe> {
+    let mut out = Vec::new();
+    for root in roots {
+        let mut probe = DirProbe {
+            path: root.to_string_lossy().to_string(),
+            exists: root.exists(),
+            files: 0,
+            bytes: 0,
+            hits: 0,
+            error: String::new(),
+        };
+        if !probe.exists {
+            probe.error = "目录不存在".into();
+            out.push(probe);
+            continue;
+        }
+        let mut hits: Vec<TokenHit> = Vec::new();
+        probe_walk(root, max_bytes, &mut probe, &mut hits, 0);
+        probe.hits = dedupe_sorted(hits).len();
+        out.push(probe);
+    }
+    out
+}
+
+fn probe_walk(dir: &Path, max_bytes: u64, probe: &mut DirProbe, hits: &mut Vec<TokenHit>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            if probe.error.is_empty() {
+                probe.error = format!("{}: {}", dir.display(), e);
+            }
+            return;
+        }
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            probe_walk(&path, max_bytes, probe, hits, depth + 1);
+            continue;
+        }
+        if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                probe.files += 1;
+                probe.bytes += bytes.len() as u64;
+                for jwt in extract_jwts(&bytes) {
+                    let info = crate::jwt::parse(&jwt);
+                    if let Some(user_id) = info.user_id {
+                        hits.push(TokenHit {
+                            user_id,
+                            exp_hours: info.exp_hours,
+                            source: path.to_string_lossy().to_string(),
+                            jwt,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                if probe.error.is_empty() {
+                    probe.error = format!("{}: {}", path.display(), e);
+                }
+            }
+        }
+    }
+}

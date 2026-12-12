@@ -262,3 +262,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// 进程探测结果：能不能读、读了多少、为什么读不到（SELinux 会挡在 open 上）。
+#[derive(Debug, Clone)]
+pub struct ProcProbe {
+    pub pid: u32,
+    pub cmdline: String,
+    pub matched: bool,
+    pub mem: String,
+    pub regions: usize,
+    pub bytes: u64,
+}
+
+/// 列出所有进程并逐个试读，给出可解释的结论（不返回 token 本身）。
+pub fn probe_proc_root(root: &Path, matchers: &[String]) -> Vec<ProcProbe> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else { return out };
+    let mut pids: Vec<u32> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+        .collect();
+    pids.sort_unstable();
+    for pid in pids {
+        let dir = root.join(pid.to_string());
+        let raw = std::fs::read(dir.join("cmdline")).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ").trim().to_string();
+        if cmdline.is_empty() {
+            continue;
+        }
+        let lower = cmdline.to_lowercase();
+        // matchers 为空 = 全部列出（自检用），否则按名字命中且排除本模块 manager 包
+        let matched = (matchers.is_empty()
+            || matchers.iter().any(|m| lower.contains(&m.to_lowercase())))
+            && !lower.contains("traeclock");
+        let region_list = std::fs::read_to_string(dir.join("maps"))
+            .map(|m| parse_maps(&m))
+            .unwrap_or_default();
+        let regions = region_list.len();
+        let bytes = region_list
+            .iter()
+            .map(|r| r.end.saturating_sub(r.start))
+            .sum::<u64>()
+            .min(DEFAULT_MAX_BYTES);
+        let mem = match std::fs::File::open(dir.join("mem")) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("{:?}", e.kind()),
+        };
+        out.push(ProcProbe {
+            pid,
+            cmdline,
+            matched,
+            mem,
+            regions,
+            bytes,
+        });
+    }
+    out
+}

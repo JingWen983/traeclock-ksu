@@ -1105,6 +1105,36 @@ fun AccountsPage() {
                             }
                         },
                         Triple("WorkBuddy", "扫码 / 网页登录") { startFlow(Apps.WB) },
+                        Triple("Trae", "导入自检（看扫了哪些目录 / 进程）") {
+                            result = "正在自检…"
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) { RootCtl.traeImportProbe() }
+                                val obj = res.json()
+                                result = if (obj?.get("ok")?.asBoolean == true) {
+                                    val dirs = obj.getAsJsonArray("app_dirs")?.map { d ->
+                                        val o = d.asJsonObject
+                                        val nm = (o["path"]?.asString ?: "?")
+                                            .substringAfterLast('/').substringAfterLast('\\')
+                                        nm + " 文件 " + (o["files"]?.asInt ?: 0) +
+                                            " / " + ((o["bytes"]?.asLong ?: 0L) / 1024) +
+                                            " KB，命中 " + (o["hits"]?.asInt ?: 0)
+                                    }?.take(4)?.joinToString("；").orEmpty().ifBlank { "无" }
+                                    val procs = obj.getAsJsonArray("processes")?.mapNotNull { e ->
+                                        val o = e.asJsonObject
+                                        if (o["matched"]?.asBoolean != true) {
+                                            null
+                                        } else {
+                                            "pid " + (o["pid"]?.asInt ?: 0) + " " +
+                                                (o["cmdline"]?.asString ?: "").take(36) +
+                                                " mem=" + (o["mem"]?.asString ?: "?")
+                                        }
+                                    }?.take(4)?.joinToString("；").orEmpty().ifBlank { "无匹配进程" }
+                                    "🔍 目录：" + dirs + "\n🔍 进程：" + procs
+                                } else {
+                                    "⚠️ " + (obj?.get("error")?.asString ?: res.stdout.takeLast(200))
+                                }
+                            }
+                        },
                     ).forEach { (label, hint, action) ->
                         Row(
                             Modifier
