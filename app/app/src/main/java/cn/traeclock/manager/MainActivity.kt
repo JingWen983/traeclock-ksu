@@ -411,6 +411,8 @@ fun HomePage() {
         var msg by remember { mutableStateOf("") }
         var refreshing by remember { mutableStateOf(false) }
         var expanded by remember { mutableStateOf(setOf<String>()) }
+        // v0.5.47: 近期积分变动卡片展开态（默认折叠，只显示今日合计）
+        var diffExpanded by remember { mutableStateOf(false) }
 
         fun refreshStatus() {
             scope.launch {
@@ -591,54 +593,77 @@ fun HomePage() {
                 AppCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        // header row: 今日合计 +N on the right
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.padding(16.dp)) {
+                        // v0.5.47: 表头整行可点——默认折叠只显示今日合计，点开展示逐笔明细
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { diffExpanded = !diffExpanded }
+                                .padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text("今日", style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
-                            Text(
-                                (if (todaySum >= 0) "+" else "") + todaySum,
-                                style = MiuixTheme.textStyles.title3,
-                                fontWeight = FontWeight.Bold,
-                                color = if (todaySum >= 0) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.error,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    (if (todaySum >= 0) "+" else "") + todaySum,
+                                    style = MiuixTheme.textStyles.title3,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (todaySum >= 0) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.error,
+                                )
+                                Text(
+                                    if (diffExpanded) "收起明细" else "展开明细",
+                                    style = MiuixTheme.textStyles.footnote2,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                            }
                         }
-                        if (diffs.isEmpty()) {
-                            Text(
-                                "暂无记录。每轮签到前后各读取一次积分并对比，变动会显示在这里。",
-                                style = MiuixTheme.textStyles.body2,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            )
-                        } else {
-                            diffs.take(20).forEach { d ->
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            "${Apps.displayName(d.app)} · ${d.name.ifEmpty { d.userId }}",
-                                            style = MiuixTheme.textStyles.body2,
-                                        )
-                                        Text(
-                                            d.date + if (d.time.isNotEmpty()) " ${d.time}" else "",
-                                            style = MiuixTheme.textStyles.footnote2,
-                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                        )
-                                    }
-                                    Column(horizontalAlignment = Alignment.End) {
-                                        Text(
-                                            d.delta?.let { (if (it >= 0) "+" else "") + it } ?: "—",
-                                            style = MiuixTheme.textStyles.body1,
-                                            fontWeight = FontWeight.Bold,
-                                            color = when {
-                                                d.delta == null -> MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                                d.delta >= 0 -> MiuixTheme.colorScheme.primary
-                                                else -> MiuixTheme.colorScheme.error
-                                            },
-                                        )
-                                        if (d.before != null || d.after != null) {
-                                            Text(
-                                                "${d.before ?: "—"} → ${d.after ?: "—"}",
-                                                style = MiuixTheme.textStyles.footnote2,
-                                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                            )
+                        AnimatedVisibility(
+                            visible = diffExpanded,
+                            enter = fadeIn(tween(200)) + expandVertically(tween(240)),
+                            exit = fadeOut(tween(140)) + shrinkVertically(tween(200)),
+                        ) {
+                            Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (diffs.isEmpty()) {
+                                    Text(
+                                        "暂无记录。每轮签到前后各读取一次积分并对比，变动会显示在这里。",
+                                        style = MiuixTheme.textStyles.body2,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                } else {
+                                    diffs.take(20).forEach { d ->
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    "${Apps.displayName(d.app)} · ${d.name.ifEmpty { d.userId }}",
+                                                    style = MiuixTheme.textStyles.body2,
+                                                )
+                                                Text(
+                                                    d.date + if (d.time.isNotEmpty()) " ${d.time}" else "",
+                                                    style = MiuixTheme.textStyles.footnote2,
+                                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                                )
+                                            }
+                                            Column(horizontalAlignment = Alignment.End) {
+                                                Text(
+                                                    d.delta?.let { (if (it >= 0) "+" else "") + it } ?: "—",
+                                                    style = MiuixTheme.textStyles.body1,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = when {
+                                                        d.delta == null -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                                        d.delta >= 0 -> MiuixTheme.colorScheme.primary
+                                                        else -> MiuixTheme.colorScheme.error
+                                                    },
+                                                )
+                                                if (d.before != null || d.after != null) {
+                                                    Text(
+                                                        "${d.before ?: "—"} → ${d.after ?: "—"}",
+                                                        style = MiuixTheme.textStyles.footnote2,
+                                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
