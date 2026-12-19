@@ -263,75 +263,82 @@ fun TraeClockApp() {
                     )
                 },
             ) { innerPadding ->
-                // 内容铺满整屏，顶栏的渐进模糊才有东西可采
-                CompositionLocalProvider(
-                    LocalPageInsets provides innerPadding,
-                    LocalBottomBarSpace provides barSpace,
-                    LocalAppBackground provides appBackground,
-                    LocalAppBackdrop provides backdrop,
-                ) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .layerBackdrop(backdrop)
+                // v0.5.48: 页面、底栏、根级 FAB 一并放进 Scaffold 的 content（body）。
+                // Miuix ScaffoldLayout 先画 body、最后画 root popup host（GlassBottomSheet /
+                // GlassDialog / GlassDropdownPreference 弹层），所以弹层与遮罩现在会盖住
+                // 底栏和 FAB；底栏/FAB 仍在 layerBackdrop 采样 Box 之外，不参与自采样。
+                Box(Modifier.fillMaxSize()) {
+                    // 内容铺满整屏，顶栏的渐进模糊才有东西可采
+                    CompositionLocalProvider(
+                        LocalPageInsets provides innerPadding,
+                        LocalBottomBarSpace provides barSpace,
+                        LocalAppBackground provides appBackground,
+                        LocalAppBackdrop provides backdrop,
                     ) {
-                        // 页面切换动画：淡入 + 轻微上浮（前进从下、返回从上），关于页也走同一条
-                        val pageKey = if (showAbout) -1 else tab
-                        AnimatedContent(
-                            targetState = pageKey,
-                            modifier = Modifier.fillMaxSize(),
-                            transitionSpec = {
-                                val forward = targetState > initialState
-                                val enter = fadeIn(tween(durationMillis = 220, delayMillis = 30)) +
-                                    slideInVertically(tween(durationMillis = 260)) { h ->
-                                        if (forward) h / 26 else -h / 26
-                                    }
-                                enter togetherWith fadeOut(tween(durationMillis = 140))
-                            },
-                            label = "page",
-                        ) { key ->
-                            when (key) {
-                                -1 -> AboutPage()
-                                0 -> HomePage()
-                                1 -> AccountsPage(showAddSheet = showAddSheet, onShowAddSheetChange = { showAddSheet = it })
-                                2 -> LogPage(refreshTick = logRefreshTick)
-                                else -> SettingsPage(onOpenAbout = { showAbout = true })
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .layerBackdrop(backdrop)
+                        ) {
+                            // 页面切换动画：淡入 + 轻微上浮（前进从下、返回从上），关于页也走同一条
+                            val pageKey = if (showAbout) -1 else tab
+                            AnimatedContent(
+                                targetState = pageKey,
+                                modifier = Modifier.fillMaxSize(),
+                                transitionSpec = {
+                                    val forward = targetState > initialState
+                                    val enter = fadeIn(tween(durationMillis = 220, delayMillis = 30)) +
+                                        slideInVertically(tween(durationMillis = 260)) { h ->
+                                            if (forward) h / 26 else -h / 26
+                                        }
+                                    enter togetherWith fadeOut(tween(durationMillis = 140))
+                                },
+                                label = "page",
+                            ) { key ->
+                                when (key) {
+                                    -1 -> AboutPage()
+                                    0 -> HomePage()
+                                    1 -> AccountsPage(showAddSheet = showAddSheet, onShowAddSheetChange = { showAddSheet = it })
+                                    2 -> LogPage(refreshTick = logRefreshTick)
+                                    else -> SettingsPage(onOpenAbout = { showAbout = true })
+                                }
                             }
                         }
                     }
-                }
-            }
-            if (!showAbout) {
-                GlassNavigationBar(
-                    items = tabs.mapIndexed { index, label ->
-                        GlassNavigationItem(
-                            icon = icons[index].toImageVector(),
-                            label = label,
-                            contentDescription = label,
+                    if (!showAbout) {
+                        GlassNavigationBar(
+                            items = tabs.mapIndexed { index, label ->
+                                GlassNavigationItem(
+                                    icon = icons[index].toImageVector(),
+                                    label = label,
+                                    contentDescription = label,
+                                )
+                            },
+                            selectedIndex = tab,
+                            onSelect = { tab = it },
+                            backdrop = backdrop,
+                            height = navHeight,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 14.dp),
                         )
-                    },
-                    selectedIndex = tab,
-                    onSelect = { tab = it },
-                    backdrop = backdrop,
-                    height = navHeight,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 14.dp),
-                )
-            }
-            // v0.5.46: 根级玻璃 FAB（悬浮在玻璃导航栏上方；按当前页切换「添加账号 / 刷新日志」）
-            if (!showAbout && (tab == 1 || tab == 2)) {
-                GlassFloatingActionButton(
-                    onClick = { if (tab == 1) showAddSheet = true else logRefreshTick++ },
-                    backdrop = backdrop,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 28.dp, bottom = barSpace + 12.dp),
-                ) {
-                    FabIcon(
-                        if (tab == 1) MiuixIcons.Symbol.Add else MiuixIcons.Symbol.Refresh,
-                        if (tab == 1) "添加账号" else "刷新日志",
-                    )
+                    }
+                    // v0.5.46: 根级玻璃 FAB（悬浮在玻璃导航栏上方；按当前页切换「添加账号 / 刷新日志」）
+                    // v0.5.48: 随底栏一起移进 Scaffold body，弹层打开时位于遮罩/弹层之下。
+                    if (!showAbout && (tab == 1 || tab == 2)) {
+                        GlassFloatingActionButton(
+                            onClick = { if (tab == 1) showAddSheet = true else logRefreshTick++ },
+                            backdrop = backdrop,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 28.dp, bottom = barSpace + 12.dp),
+                        ) {
+                            FabIcon(
+                                if (tab == 1) MiuixIcons.Symbol.Add else MiuixIcons.Symbol.Refresh,
+                                if (tab == 1) "添加账号" else "刷新日志",
+                            )
+                        }
+                    }
                 }
             }
         }
