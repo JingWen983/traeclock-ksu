@@ -22,11 +22,7 @@ const DATA_DIR_ENV: &str = "TRAECLOCK_DATA_DIR";
 const DEFAULT_DATA_DIR: &str = "/data/adb/traeclock";
 /// Max no-network backoff attempts per round trigger.
 const NET_RETRY_MAX: u32 = 3;
-/// Max daily attempts per app when rounds keep failing completely (v0.5.25):
-/// after this many attempts today, the app waits for tomorrow instead of
-/// retrying every wake (10-minute capped sleeps would otherwise hammer the
-/// server all day). Success or partial success resets the gate via last_rounds.
-const MAX_DAILY_ATTEMPTS: usize = 8;
+// MAX_DAILY_ATTEMPTS now lives in tc_core::schedule (shared with ctl status).
 const PID_FILE: &str = "daemon.pid";
 
 /// INFO logger: every line carries a local timestamp, e.g.
@@ -93,11 +89,17 @@ fn main() {
         cfg0.enable_wb,
     ));
 
+    let mut last_logged: i64 = -1;
     loop {
         let cfg = store.config();
         // cap the sleep to 10-minute chunks so config changes take effect promptly
         let wake = next_wake_secs(&store, &cfg).clamp(60, 600);
-        log.info(&format!("sleeping {wake}s until next scheduled check"));
+        // v0.5.45: only log when the wake bucket moves by >= 1 min (the old code
+        // wrote one line every loop even while idling through the same chunk)
+        if last_logged < 0 || (wake - last_logged).abs() >= 60 {
+            log.info(&format!("sleeping {wake}s until next scheduled check"));
+            last_logged = wake;
+        }
         std::thread::sleep(std::time::Duration::from_secs(wake as u64));
 
         let cfg = store.config();
@@ -105,38 +107,17 @@ fn main() {
     }
 }
 
-/// Run every enabled app that is due: due = today's pick has passed AND the
-/// app has not completed a round today. This is the missed-round recovery —
-/// if deep sleep pushed us past the window, we run immediately on wake.
+/// Run every enabled app whose next_due says RunNow. next_due is shared with
+/// `traeclockctl status`, so the countdown shown in the app and what the daemon
+/// does can never drift apart again.
 fn run_due_apps(store: &Store, cfg: &AppConfig, log: &Log) {
     let now = Local::now();
-    let now_min = now.hour() * 60 + now.minute();
     for app in [APP_TRAE, APP_WB] {
-        let enabled = match app {
-            APP_TRAE => cfg.enable_trae,
-            _ => cfg.enable_wb,
-        };
-        if !enabled {
+        let facts = sched_facts(store, app, now.timestamp());
+        if schedule::next_due(cfg, app, &facts, now) != schedule::NextDue::RunNow {
             continue;
         }
         let pick_min = schedule::pick_min_for_day(cfg, &now.format("%Y-%m-%d").to_string(), app);
-        if now_min < pick_min {
-            continue; // today's slot not reached yet
-        }
-        // v0.5.25: "ran today" only gates when the last round accomplished
-        // something (ok+already > 0). A fully-failed round keeps the app due
-        // so the next wake retries it — capped at MAX_DAILY_ATTEMPTS per day.
-        let rec = store.state().last_rounds.get(app).cloned();
-        if let Some(r) = &rec {
-            if r.time.starts_with(&now.format("%Y-%m-%d").to_string()) {
-                if r.ok + r.already + r.skipped > 0 {
-                    continue; // done for today (skip = 今天没有签到任务，不算失败)
-                }
-                if r.attempts >= MAX_DAILY_ATTEMPTS {
-                    continue; // gave up for today (all attempts failed)
-                }
-            }
-        }
         log.info(&format!(
             "round due: {app} (pick {:02}:{:02}, now {:02}:{:02})",
             pick_min / 60,
@@ -145,6 +126,24 @@ fn run_due_apps(store: &Store, cfg: &AppConfig, log: &Log) {
             now.minute(),
         ));
         run_with_net_backoff(store, cfg, app, log);
+    }
+}
+
+/// Snapshot the facts next_due needs for one app.
+fn sched_facts(store: &Store, app: &str, now_ts: i64) -> schedule::SchedFacts {
+    let acc = store.accounts();
+    let enabled: Vec<_> = acc.accounts.iter().filter(|a| a.app == app && a.enabled).collect();
+    let cds = store.cooldowns();
+    let earliest = enabled
+        .iter()
+        .filter_map(|a| cds.cooldowns.get(&a.user_id))
+        .map(|e| e.until)
+        .filter(|u| *u > now_ts && *u < 9_999_999_999)
+        .min();
+    schedule::SchedFacts {
+        enabled_accounts: enabled.len(),
+        last_round: store.state().last_rounds.get(app).cloned(),
+        earliest_cooldown_until: earliest,
     }
 }
 
@@ -164,7 +163,8 @@ fn run_with_net_backoff(store: &Store, cfg: &AppConfig, app: &str, log: &Log) {
         let ok = v.get("ok").and_then(|x| x.as_i64()).unwrap_or(0);
         let already = v.get("already").and_then(|x| x.as_i64()).unwrap_or(0);
         let failed = v.get("failed").and_then(|x| x.as_i64()).unwrap_or(0);
-        log.info(&format!("{app} round done: ok={ok} already={already} failed={failed}"));
+        let skipped = v.get("skipped").and_then(|x| x.as_i64()).unwrap_or(0);
+        log.info(&format!("{app} round done: ok={ok} already={already} failed={failed} skipped={skipped}"));
         // retry only when the whole round failed AND the network is actually down
         if failed == 0 || ok > 0 || already > 0 || net_ok {
             return;
@@ -176,49 +176,23 @@ fn run_with_net_backoff(store: &Store, cfg: &AppConfig, app: &str, log: &Log) {
     }
 }
 
-/// Seconds until the nearest upcoming daily pick (or a due-but-not-run round → 0).
-/// The 10-minute cap in main() keeps the daemon responsive to config changes
-/// and lets tomorrow's pick be recomputed after midnight.
+/// Seconds until the nearest next_due action across enabled apps (0 = due now).
+/// main() clamps to [60, 600] so config changes take effect promptly.
 fn next_wake_secs(store: &Store, cfg: &AppConfig) -> i64 {
     let now: DateTime<Local> = Local::now();
-    let today = now.format("%Y-%m-%d").to_string();
-    let now_min = now.hour() * 60 + now.minute();
-    let mut best = 86400i64;
-
+    let now_ts = now.timestamp();
+    let mut best: Option<i64> = None;
     for app in [APP_TRAE, APP_WB] {
-        let enabled = match app {
-            APP_TRAE => cfg.enable_trae,
-            _ => cfg.enable_wb,
+        let facts = sched_facts(store, app, now_ts);
+        let secs = match schedule::next_due(cfg, app, &facts, now) {
+            schedule::NextDue::RunNow => 0,
+            schedule::NextDue::At(t) => (t - now_ts).max(0),
+            schedule::NextDue::DoneForToday => continue,
         };
-        if !enabled {
-            continue;
-        }
-        let pick_min = schedule::pick_min_for_day(cfg, &today, app);
-        let ran_today = already_ran_today(store, app);
-        if now_min < pick_min {
-            // upcoming today
-            best = best.min(pick_min as i64 * 60 - now_min as i64 * 60 - now.second() as i64);
-        } else if !ran_today {
-            // due now (missed-window recovery) → wake immediately
-            return 0;
-        }
+        best = Some(best.map_or(secs, |b: i64| b.min(secs)));
     }
-    best.max(0)
+    best.unwrap_or(86_400)
 }
-
-fn already_ran_today(store: &Store, app: &str) -> bool {
-    // v0.5.25 semantics: a day counts as "ran" only when the last round for
-    // this app accomplished something (ok+already > 0) — a fully-failed round
-    // keeps the app due for retry (capped by MAX_DAILY_ATTEMPTS in run_due_apps).
-    let state = store.state();
-    let today = Local::now().format("%Y-%m-%d").to_string();
-    state
-        .last_rounds
-        .get(app)
-        .map(|r| r.time.starts_with(&today) && r.ok + r.already + r.skipped > 0)
-        .unwrap_or(false)
-}
-
 /// Cheap connectivity probe.
 fn net_probe() -> bool {
     let agent = tc_core::http::agent(5);

@@ -129,6 +129,24 @@ pub fn secs_until_next_checkin_reset() -> i64 {
     }
 }
 
+/// 下一个「北京时间 04:00」的 unix 秒（额度按自然日恢复的翻牌点）。
+/// 上游 `pool.rs::next_0400` 同源：固定 UTC+8、无夏令时。
+pub fn next_0400_beijing(now_ts: i64) -> i64 {
+    const CST: i64 = 8 * 3600;
+    let local = now_ts + CST;
+    let day = local.div_euclid(86_400);
+    let mut t = day * 86_400 + 4 * 3600; // 今天北京 04:00（同一偏移坐标系）
+    if t <= local {
+        t += 86_400; // 已过 → 明天 04:00
+    }
+    t - CST
+}
+
+/// PlanLimit 的实际冷却秒数：`min(12h, 距离下一个北京 04:00)`。
+pub fn planlimit_secs(now_ts: i64, cooldown_seconds: i64) -> i64 {
+    cooldown_seconds.min(next_0400_beijing(now_ts) - now_ts)
+}
+
 /// In-memory cooldown state with the source's persistence semantics.
 /// The daemon persists the map to disk via the store layer; this type holds
 /// the pure update logic so tests run without any filesystem.
@@ -146,6 +164,8 @@ impl CooldownState {
             self.map.updated_at = Some(now_iso());
             return;
         }
+        // 取时统一（上游 3.9.12）：整次 update 只读一次时钟，避免跨过 04:00 翻牌点时多锁
+        let now_ts = chrono::Utc::now().timestamp();
         let entry = if cooldown_seconds == -1 {
             CooldownEntry {
                 error_type: error_type.into(),
@@ -171,15 +191,22 @@ impl CooldownState {
             } else {
                 CooldownEntry {
                     error_type: error_type.into(),
-                    until: chrono::Utc::now().timestamp() + cooldown_seconds,
+                    until: now_ts + cooldown_seconds,
                     reason: reason.into(),
                     error_count: 0,
                 }
             }
         } else {
+            // 上游 3.9.12：PlanLimit 取 min(12h, 下一个北京时间 04:00) —— 额度按自然日恢复，
+            // 深夜命中 12h 会白锁到次日上午 10 点多
+            let secs = if error_type == "PlanLimit" {
+                planlimit_secs(now_ts, cooldown_seconds)
+            } else {
+                cooldown_seconds
+            };
             CooldownEntry {
                 error_type: error_type.into(),
-                until: chrono::Utc::now().timestamp() + cooldown_seconds,
+                until: now_ts + secs,
                 reason: reason.into(),
                 error_count: 0,
             }
@@ -308,5 +335,38 @@ mod tests {
         let s = secs_until_next_checkin_reset();
         assert!((600..=86_700).contains(&s), "secs={s}");
         assert!(s > 86_400 || s >= 600);
+    }
+
+    /// 上游 3.9.12：PlanLimit 冷却取 min(12h, 下一个北京时间 04:00)。
+    #[test]
+    fn planlimit_cooldown_capped_at_next_0400_beijing() {
+        let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        // 北京 22:39 命中 → 到明日 04:00 只有 5h21m，而不是 12h
+        let night = ts("2026-12-16T14:39:00+00:00");
+        assert_eq!(next_0400_beijing(night), ts("2026-12-16T20:00:00+00:00"));
+        assert_eq!(next_0400_beijing(night) - night, 5 * 3600 + 21 * 60);
+        assert_eq!(planlimit_secs(night, 43_200), 19_260);
+        // 北京 09:00 命中 → 次日 04:00 还有 19h → 保持 12h
+        let morning = ts("2026-12-16T01:00:00+00:00");
+        assert_eq!(next_0400_beijing(morning) - morning, 19 * 3600);
+        assert_eq!(planlimit_secs(morning, 43_200), 43_200);
+        // 恰在北京 04:00 → 翻到明天 04:00（86400s），仍取 12h
+        let four = ts("2026-12-15T20:00:00+00:00");
+        assert_eq!(next_0400_beijing(four) - four, 86_400);
+        assert_eq!(planlimit_secs(four, 43_200), 43_200);
+        // 非 PlanLimit 类型不受影响
+        assert_eq!(planlimit_secs(night, 300), 300);
+    }
+
+    /// 上游 3.9.12：限流/频率类只给短冷却并继续重试，不是当日终态。
+    #[test]
+    fn soft_rate_is_short_cooldown_not_terminal() {
+        let (kind, secs) = classify_error(429, None);
+        assert_eq!(kind, "SoftRate");
+        assert_eq!(secs, 60);
+        let mut cs = CooldownState::default();
+        cs.update("u1", "SoftRate", secs, "频率过快");
+        let left = cs.map.cooldowns.get("u1").unwrap().until - chrono::Utc::now().timestamp();
+        assert!(left > 0 && left <= 60, "left={left}");
     }
 }

@@ -144,32 +144,47 @@ fn cmd_status(store: &Store) -> i32 {
     let cfg = store.config();
     let acc = store.accounts();
     let state = store.state();
+    let cds = store.cooldowns();
     let now = chrono::Local::now();
+    let now_ts = now.timestamp();
     let mut next: Option<serde_json::Value> = None;
     for app in [APP_TRAE, APP_WB] {
-        let enabled = match app {
-            APP_TRAE => cfg.enable_trae,
-            _ => cfg.enable_wb,
+        // v0.5.45: same next_due() the daemon sleeps on — countdown and actual
+        // behavior share one implementation (fixes 24h drift / premature 0).
+        let enabled_accounts = acc
+            .accounts
+            .iter()
+            .filter(|a| a.app == app && a.enabled)
+            .count();
+        let earliest = acc
+            .accounts
+            .iter()
+            .filter(|a| a.app == app && a.enabled)
+            .filter_map(|a| cds.cooldowns.get(&a.user_id))
+            .map(|e| e.until)
+            .filter(|u| *u > now_ts && *u < 9_999_999_999)
+            .min();
+        let last = state.last_rounds.get(app);
+        let facts = tc_core::schedule::SchedFacts {
+            enabled_accounts,
+            last_round: last.cloned(),
+            earliest_cooldown_until: earliest,
         };
-        if !enabled {
+        let ran_today = last
+            .map(|r| tc_core::schedule::closed_today(r, now))
+            .unwrap_or(false);
+        let (st, in_secs, at) = match tc_core::schedule::next_due(&cfg, app, &facts, now) {
+            tc_core::schedule::NextDue::RunNow => ("run_now", 0i64, now_ts),
+            tc_core::schedule::NextDue::At(t) => ("at", (t - now_ts).max(0), t),
+            tc_core::schedule::NextDue::DoneForToday => ("done", -1i64, 0i64),
+        };
+        if st == "done" {
             continue;
         }
-        let last_date = state
-            .last_rounds
-            .get(app)
-            .map(|r| r.time.clone())
-            .unwrap_or_default();
-        let ran_today =
-            last_date.starts_with(&now.format("%Y-%m-%d").to_string());
-        let today_str = now.format("%Y-%m-%d").to_string();
-        let s = tc_core::schedule::seconds_until_next(
-            &cfg,
-            app,
-            if ran_today { Some(today_str.as_str()) } else { None },
-            now,
-        );
-        let entry = serde_json::json!({ "app": app, "in_secs": s, "ran_today": ran_today });
-        if next.as_ref().map(|n| n["in_secs"].as_i64().unwrap_or(i64::MAX) > s).unwrap_or(true) {
+        let entry = serde_json::json!({
+            "app": app, "state": st, "in_secs": in_secs, "at": at, "ran_today": ran_today,
+        });
+        if next.as_ref().map(|n| n["in_secs"].as_i64().unwrap_or(i64::MAX) > in_secs).unwrap_or(true) {
             next = Some(entry);
         }
     }

@@ -1,86 +1,133 @@
-//! Scheduling math: next check-in instant inside the configured window with
-//! optional jitter (anti-risk-control), tolerant to deep-sleep deferrals.
+//! Scheduling math: the single source of truth for "when is this app due next?".
 //!
-//! The daemon loops: compute next instant → nanosleep → run → repeat. If the
-//! device slept past the chosen instant, the round runs immediately upon wake
-//! (missed windows are never silently skipped).
+//! Both the daemon (sleep / run gate) and `traeclockctl status` (countdown) call
+//! `next_due`, so the displayed countdown can never disagree with what the daemon
+//! actually does. Semantics:
+//! - pick = deterministic per (day, app) jitter inside [window_start, window_end)
+//!   (jitter off → window_start).
+//! - Today not run yet: before pick → At(today pick); at/after pick → RunNow
+//!   (catch-up: a missed window is never skipped).
+//! - Today ran and closed cleanly (ok+already>0 && failed==0), or attempts hit
+//!   MAX_DAILY_ATTEMPTS → At(tomorrow pick).
+//! - Today ran but still has failures → retry after a fixed gap (30 min in jitter
+//!   mode, upstream 3.9.12; 10 min otherwise), but never before cooling accounts
+//!   thaw (cooldown-skipped round = retry when thawed, never a 60 s busy loop).
+//! - Disabled app or zero enabled accounts → DoneForToday (no busy loop).
 
 use crate::config::AppConfig;
-use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
+use crate::store::{RoundRecord, APP_TRAE, APP_WB};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
 
-/// Seconds until the next round should start, given the last completed round
-/// for `app` (as local date string) and the config window.
-///
-/// Semantics:
-/// - If today's window already passed and the app already ran today → schedule
-///   tomorrow's pick.
-/// - If the window is active now and the app hasn't run today → run immediately.
-/// - If the window is in the future today → sleep until the picked instant.
-pub fn seconds_until_next(
-    cfg: &AppConfig,
-    app: &str,
-    last_round_date: Option<&str>,
-    now: DateTime<Local>,
-) -> i64 {
+/// Daily attempt cap for retrying a failing round (moved here from traeclockd so
+/// daemon, ctl status and tests share one constant).
+pub const MAX_DAILY_ATTEMPTS: usize = 8;
+/// Upstream 3.9.12: random-mode full-round failure retries after a fixed 30 min.
+pub const RETRY_GAP_JITTER_SECS: i64 = 30 * 60;
+/// Fixed-time mode keeps the old 10 min retry cadence.
+pub const RETRY_GAP_FIXED_SECS: i64 = 10 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextDue {
+    /// Run the round now (pick reached today and not accomplished yet).
+    RunNow,
+    /// Next action instant, unix seconds.
+    At(i64),
+    /// Nothing to do today (disabled app / no enabled accounts).
+    DoneForToday,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SchedFacts {
+    /// Enabled accounts for this app.
+    pub enabled_accounts: usize,
+    /// Last recorded round for this app (any day).
+    pub last_round: Option<RoundRecord>,
+    /// Earliest cooldown end (unix secs, only entries > now) among enabled accounts.
+    pub earliest_cooldown_until: Option<i64>,
+}
+
+fn app_enabled(cfg: &AppConfig, app: &str) -> bool {
+    match app {
+        APP_TRAE => cfg.enable_trae,
+        APP_WB => cfg.enable_wb,
+        _ => false,
+    }
+}
+
+fn tomorrow_of(now: DateTime<Local>) -> NaiveDate {
+    now.date_naive().succ_opt().unwrap_or_else(|| now.date_naive())
+}
+
+/// Resolve a local wall-clock minute-of-day on `date` to an instant.
+/// `.earliest()` picks the first occurrence on DST fall-back and lets us fall
+/// back explicitly when the wall time does not exist (spring-forward gap).
+pub fn pick_datetime(date: NaiveDate, pick_min: u32) -> Option<DateTime<Local>> {
+    let naive = date.and_hms_opt((pick_min / 60) as u32, pick_min % 60, 0)?;
+    Local.from_local_datetime(&naive).earliest()
+}
+
+fn pick_ts_on(cfg: &AppConfig, app: &str, date: NaiveDate, now: DateTime<Local>) -> i64 {
+    let dstr = date.format("%Y-%m-%d").to_string();
+    let pick = pick_min_for_day(cfg, &dstr, app);
+    pick_datetime(date, pick)
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|| now.timestamp() + 24 * 3600)
+}
+
+fn round_ts(time: &str) -> Option<i64> {
+    let n = NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S").ok()?;
+    Local.from_local_datetime(&n).earliest().map(|d| d.timestamp())
+}
+
+/// A round today that closed the day cleanly: something succeeded and nothing failed.
+pub fn closed_today(rec: &RoundRecord, now: DateTime<Local>) -> bool {
+    let today = now.format("%Y-%m-%d").to_string();
+    rec.time.starts_with(&today) && rec.failed == 0 && rec.ok + rec.already > 0
+}
+
+/// When is `app` due next?
+pub fn next_due(cfg: &AppConfig, app: &str, f: &SchedFacts, now: DateTime<Local>) -> NextDue {
+    if !app_enabled(cfg, app) || f.enabled_accounts == 0 {
+        return NextDue::DoneForToday;
+    }
     let today = now.date_naive();
     let today_str = today.format("%Y-%m-%d").to_string();
-    let ran_today = last_round_date == Some(today_str.as_str());
+    let now_ts = now.timestamp();
+    let tomorrow_ts = pick_ts_on(cfg, app, tomorrow_of(now), now);
 
-    let start_min = cfg.window_start_min;
-    let end_min = cfg.window_end_min;
-    let now_min = now.hour() as u32 * 60 + now.minute() as u32;
-
-    // deterministic-per-day pseudo-random pick inside the window (jitter)
-    let pick_min = if cfg.jitter {
-        jitter_pick_min(cfg, &today_str, app, start_min, end_min)
-    } else {
-        start_min
-    };
-
-    if now_min < start_min {
-        // window not started yet today
-        return seconds_until_today_min(now, pick_min);
-    }
-    if now_min < end_min {
-        if ran_today {
-            // done for today → tomorrow's pick
-            let tomorrow_pick = if cfg.jitter {
-                jitter_pick_min(cfg, &tomorrow_str(&today), app, start_min, end_min)
-            } else {
-                start_min
-            };
-            return seconds_until_today_min(now, tomorrow_pick) + 24 * 3600;
+    if let Some(last) = &f.last_round {
+        if last.time.starts_with(&today_str) {
+            if closed_today(last, now) || last.attempts >= MAX_DAILY_ATTEMPTS {
+                return NextDue::At(tomorrow_ts);
+            }
+            // Round ran today but still needs another attempt.
+            let gap = if cfg.jitter { RETRY_GAP_JITTER_SECS } else { RETRY_GAP_FIXED_SECS };
+            let mut retry_at = round_ts(&last.time).unwrap_or(now_ts) + gap;
+            if let Some(until) = f.earliest_cooldown_until {
+                if until >= tomorrow_ts {
+                    // Everyone is locked until at least tomorrow's pick.
+                    return NextDue::At(tomorrow_ts);
+                }
+                retry_at = retry_at.max(until + 60);
+            }
+            // A retry that would spill into tomorrow must not pre-empt tomorrow's pick.
+            let tomorrow_start_ts = pick_datetime(tomorrow_of(now), 0)
+                .map(|d| d.timestamp())
+                .unwrap_or(tomorrow_ts);
+            if retry_at >= tomorrow_start_ts {
+                return NextDue::At(tomorrow_ts);
+            }
+            return NextDue::At(retry_at.max(now_ts));
         }
-        // window active, not run today → run now
-        return 0;
     }
-    // window over for today → tomorrow's pick
-    let tomorrow_pick = if cfg.jitter {
-        jitter_pick_min(cfg, &tomorrow_str(&today), app, start_min, end_min)
+
+    // Nothing recorded today yet: wait for today's pick, or run now (catch-up).
+    let today_pick_ts = pick_ts_on(cfg, app, today, now);
+    if now_ts < today_pick_ts {
+        NextDue::At(today_pick_ts)
     } else {
-        start_min
-    };
-    seconds_until_today_min(now, tomorrow_pick) + 24 * 3600
-}
-
-fn tomorrow_str(today: &chrono::NaiveDate) -> String {
-    (today.succ_opt().unwrap_or(*today)).format("%Y-%m-%d").to_string()
-}
-
-fn seconds_until_today_min(now: DateTime<Local>, target_min: u32) -> i64 {
-    let today = now.date_naive();
-    let target = Local
-        .with_ymd_and_hms(
-            today.year(),
-            today.month(),
-            today.day(),
-            (target_min / 60) as u32,
-            target_min % 60,
-            0,
-        )
-        .single()
-        .unwrap_or_else(|| now + chrono::Duration::hours(1));
-    (target - now).num_seconds().max(0)
+        NextDue::RunNow
+    }
 }
 
 /// Per-day per-app stable pseudo-random pick inside [start, end).
@@ -107,45 +154,140 @@ pub fn pick_min_for_day(cfg: &AppConfig, date: &str, app: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
 
     fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Local> {
-        Local
-            .with_ymd_and_hms(y, m, d, h, min, 0)
-            .single()
-            .unwrap()
+        pick_datetime(NaiveDate::from_ymd_opt(y, m, d).unwrap(), h * 60 + min).unwrap()
+    }
+
+    fn rec(time: &str, ok: usize, already: usize, failed: usize, skipped: usize, attempts: usize) -> RoundRecord {
+        RoundRecord {
+            time: time.to_string(),
+            app: "trae".into(),
+            ok,
+            already,
+            failed,
+            skipped,
+            attempts,
+        }
+    }
+
+    fn facts(last: Option<RoundRecord>) -> SchedFacts {
+        SchedFacts { enabled_accounts: 2, last_round: last, earliest_cooldown_until: None }
+    }
+
+    /// Today's pick for (cfg, app) at 00:00 local as unix secs.
+    fn pick_ts(cfg: &AppConfig, app: &str, y: i32, m: u32, d: u32) -> i64 {
+        let date = NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let p = pick_min_for_day(cfg, &date.format("%Y-%m-%d").to_string(), app);
+        pick_datetime(date, p).unwrap().timestamp()
     }
 
     #[test]
-    fn before_window_schedules_pick() {
+    fn before_window_schedules_todays_pick() {
         let cfg = AppConfig::default(); // 08:00-10:00 jitter on
         let now = at(2026, 10, 11, 6, 0);
-        let s = seconds_until_next(&cfg, "trae", None, now);
-        // pick inside today's window: 08:00 → 2h away, 09:59:59 → just under 4h
-        assert!((2 * 3600..=4 * 3600).contains(&s), "s={s}");
+        let target = pick_ts(&cfg, "trae", 2026, 10, 11);
+        assert_eq!(next_due(&cfg, "trae", &facts(None), now), NextDue::At(target));
+        assert!((2 * 3600..=4 * 3600).contains(&(target - now.timestamp())));
     }
 
     #[test]
-    fn inside_window_runs_now_when_not_run() {
+    fn inside_window_before_pick_waits_for_pick() {
         let cfg = AppConfig::default();
-        let now = at(2026, 10, 11, 9, 0);
-        assert_eq!(seconds_until_next(&cfg, "trae", None, now), 0);
+        let target = pick_ts(&cfg, "trae", 2026, 10, 11);
+        let pick_dt = DateTime::from_timestamp(target, 0).unwrap().with_timezone(&Local);
+        // 30 min before today's pick → still waiting (old code reported 0 here)
+        let now = pick_dt - chrono::Duration::minutes(30);
+        assert_eq!(next_due(&cfg, "trae", &facts(None), now), NextDue::At(target));
     }
 
     #[test]
-    fn inside_window_tomorrow_when_ran_today() {
+    fn inside_window_at_pick_without_round_runs_now() {
         let cfg = AppConfig::default();
-        let now = at(2026, 10, 11, 9, 0);
-        let s = seconds_until_next(&cfg, "trae", Some("2026-10-11"), now);
-        // tomorrow between 22h and 26h away
-        assert!((22 * 3600..=26 * 3600).contains(&s), "s={s}");
+        let target = pick_ts(&cfg, "trae", 2026, 10, 11);
+        let now = DateTime::from_timestamp(target, 0).unwrap().with_timezone(&Local);
+        assert_eq!(next_due(&cfg, "trae", &facts(None), now), NextDue::RunNow);
+        assert_eq!(next_due(&cfg, "trae", &facts(None), now + chrono::Duration::minutes(5)), NextDue::RunNow);
     }
 
     #[test]
-    fn after_window_tomorrow() {
+    fn after_window_without_round_is_catch_up_run_now() {
         let cfg = AppConfig::default();
         let now = at(2026, 10, 11, 12, 0);
-        let s = seconds_until_next(&cfg, "trae", None, now);
-        assert!((18 * 3600..=24 * 3600).contains(&s), "s={s}");
+        assert_eq!(next_due(&cfg, "trae", &facts(None), now), NextDue::RunNow);
+    }
+
+    #[test]
+    fn closed_today_schedules_exact_tomorrow_pick_no_drift() {
+        let cfg = AppConfig::default();
+        let now = at(2026, 10, 11, 12, 0); // 12:00 is later in the day than any pick in 08:00-10:00
+        let last = rec("2026-10-11T09:00:00", 2, 0, 0, 0, 1);
+        let target = pick_ts(&cfg, "trae", 2026, 10, 12);
+        assert_eq!(next_due(&cfg, "trae", &facts(Some(last)), now), NextDue::At(target));
+        let diff = target - now.timestamp();
+        assert!(diff > 18 * 3600 && diff < 24 * 3600, "diff={diff}"); // old code gave exactly 24h
+        assert_ne!(diff, 24 * 3600);
+    }
+
+    #[test]
+    fn failed_round_retries_after_fixed_gap() {
+        let cfg = AppConfig::default();
+        let now = at(2026, 10, 11, 9, 10);
+        let last = rec("2026-10-11T09:05:00", 0, 0, 1, 0, 1);
+        let got = next_due(&cfg, "trae", &facts(Some(last.clone())), now);
+        let last_ts = round_ts("2026-10-11T09:05:00").unwrap();
+        assert_eq!(got, NextDue::At(last_ts + RETRY_GAP_JITTER_SECS));
+        let mut fixed = AppConfig::default();
+        fixed.jitter = false;
+        assert_eq!(next_due(&fixed, "trae", &facts(Some(last)), now), NextDue::At(round_ts("2026-10-11T09:05:00").unwrap() + RETRY_GAP_FIXED_SECS));
+    }
+
+    #[test]
+    fn attempts_capped_waits_for_tomorrow_instead_of_busy_loop() {
+        let cfg = AppConfig::default();
+        let now = at(2026, 10, 11, 9, 10);
+        let last = rec("2026-10-11T09:05:00", 0, 0, 2, 0, MAX_DAILY_ATTEMPTS);
+        let target = pick_ts(&cfg, "trae", 2026, 10, 12);
+        assert_eq!(next_due(&cfg, "trae", &facts(Some(last)), now), NextDue::At(target));
+    }
+
+    #[test]
+    fn all_cooling_round_waits_for_thaw_not_60s_tick() {
+        let cfg = AppConfig::default();
+        let now = at(2026, 10, 11, 9, 10);
+        let last = rec("2026-10-11T09:05:00", 0, 0, 0, 2, 1);
+        let thaw = at(2026, 10, 11, 10, 0).timestamp();
+        let mut f = facts(Some(last.clone()));
+        f.earliest_cooldown_until = Some(thaw);
+        // retry gap (09:35) has elapsed by thaw → wait until thaw + 60 s
+        assert_eq!(next_due(&cfg, "trae", &f, now), NextDue::At(thaw + 60));
+        // cooling only briefly (thaws before the 30 min gap ends) → gap still applies
+        let mut f2 = facts(Some(last.clone()));
+        f2.earliest_cooldown_until = Some(at(2026, 10, 11, 9, 20).timestamp());
+        assert_eq!(next_due(&cfg, "trae", &f2, now), NextDue::At(round_ts("2026-10-11T09:05:00").unwrap() + RETRY_GAP_JITTER_SECS));
+        // locked past tomorrow's pick → tomorrow's pick
+        let mut f3 = facts(Some(last));
+        f3.earliest_cooldown_until = Some(at(2026, 10, 12, 8, 0).timestamp());
+        assert_eq!(next_due(&cfg, "trae", &f3, now), NextDue::At(pick_ts(&cfg, "trae", 2026, 10, 12)));
+    }
+
+    #[test]
+    fn zero_accounts_or_disabled_is_done_for_today() {
+        let mut cfg = AppConfig::default();
+        let now = at(2026, 10, 11, 9, 0);
+        let empty = SchedFacts::default();
+        assert_eq!(next_due(&cfg, "trae", &empty, now), NextDue::DoneForToday);
+        cfg.enable_wb = false;
+        assert_eq!(next_due(&cfg, "wb", &facts(None), now), NextDue::DoneForToday);
+    }
+
+    #[test]
+    fn yesterday_failed_round_does_not_block_today() {
+        let cfg = AppConfig::default();
+        let now = at(2026, 10, 11, 12, 0);
+        let last = rec("2026-10-10T09:05:00", 0, 0, 2, 0, 8);
+        assert_eq!(next_due(&cfg, "trae", &facts(Some(last)), now), NextDue::RunNow);
     }
 
     #[test]
@@ -159,7 +301,6 @@ mod tests {
         assert!((480..600).contains(&a));
         assert!((480..600).contains(&b));
         assert!((480..600).contains(&a_next_day));
-        // statistically expected to differ across apps/days; not a hard assert
         let _ = (b, a_next_day);
     }
 
@@ -168,7 +309,15 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.jitter = false;
         let now = at(2026, 10, 11, 6, 0);
-        let s = seconds_until_next(&cfg, "trae", None, now);
-        assert_eq!(s, 2 * 3600); // exactly 08:00
+        assert_eq!(next_due(&cfg, "trae", &facts(None), now), NextDue::At(at(2026, 10, 11, 8, 0).timestamp()));
+    }
+
+    #[test]
+    fn closed_today_reads_failed_as_not_closed() {
+        assert!(closed_today(&rec("2026-10-11T09:05:00", 1, 0, 0, 0, 1), at(2026, 10, 11, 9, 10)));
+        assert!(closed_today(&rec("2026-10-11T09:05:00", 0, 2, 0, 0, 1), at(2026, 10, 11, 9, 10)));
+        assert!(!closed_today(&rec("2026-10-11T09:05:00", 1, 0, 1, 0, 1), at(2026, 10, 11, 9, 10)));
+        assert!(!closed_today(&rec("2026-10-11T09:05:00", 0, 0, 0, 2, 1), at(2026, 10, 11, 9, 10)));
+        assert!(!closed_today(&rec("2026-10-10T09:05:00", 2, 0, 0, 0, 1), at(2026, 10, 11, 9, 10)));
     }
 }

@@ -735,21 +735,16 @@ fun AccountsPage() {
         // login flow state (moved from the removed 登录 tab)
         var activeFlow by remember { mutableStateOf<String?>(null) }
         var result by remember { mutableStateOf("") }
-        var clearCookies by remember { mutableStateOf(false) }
         var traeUrl by remember { mutableStateOf<String?>(null) }
         var wbState by remember { mutableStateOf<String?>(null) }
         var wbUrl by remember { mutableStateOf<String?>(null) }
+        var wbPollJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
         var showAddSheet by remember { mutableStateOf(false) }
-        // 浏览器授权路径：应用自己监听 127.0.0.1:17388 接 Trae 的回调（WebView 白屏时的主路径）
+        // 浏览器授权（Trae）：应用自己监听 127.0.0.1:17388 接回调
         var catcher by remember { mutableStateOf<TraeLoginCatcher?>(null) }
-        // 粘贴 JWT 登录（不经过网页）：白屏时的确定性路径
-        var showJwtDialog by remember { mutableStateOf(false) }
-        var jwtText by remember { mutableStateOf("") }
-        var jwtName by remember { mutableStateOf("") }
-        var jwtBusy by remember { mutableStateOf(false) }
-        var jwtError by remember { mutableStateOf("") }
-        androidx.compose.runtime.DisposableEffect(Unit) { onDispose { catcher?.stop() } }
-
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onDispose { catcher?.stop(); wbPollJob?.cancel() }
+        }
         fun refresh() = scope.launch {
             withContext(Dispatchers.IO) {
                 accounts = RootCtl.accounts(filter).map { parseAccount(it) }.also { DataCache.accounts = it }
@@ -759,9 +754,11 @@ fun AccountsPage() {
 
         fun closeFlow() {
             activeFlow = null; traeUrl = null; wbState = null; wbUrl = null
+            wbPollJob?.cancel(); wbPollJob = null
+            catcher?.stop(); catcher = null
         }
 
-        // WebView 拦截到的回调 与 本机监听收到的回调 走同一条收尾路径
+        // 本机 17388 监听收到的回调：换凭证落库并刷新账号列表
         fun finishTraeLogin(cbUrl: String) {
             scope.launch {
                 val r = withContext(Dispatchers.IO) { RootCtl.traeCallback(cbUrl) }
@@ -778,45 +775,18 @@ fun AccountsPage() {
         }
 
         fun openUrlInBrowser(url: String): Boolean = runCatching {
-            val i = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            RootCtlAppContextHolder.context.startActivity(i)
+            val view = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            view.addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+            view.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            // 走选择器交到浏览器手里：装了 Trae 客户端时 www.trae.cn 的 App Link 会抢走授权页
+            val chooser = android.content.Intent.createChooser(view, "选择浏览器登录")
+            chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            RootCtlAppContextHolder.context.startActivity(chooser)
         }.isSuccess
 
-        // start the chosen flow after the account-type picker
-        fun startFlow(app: String) {
-            scope.launch {
-                if (clearCookies) {
-                    // CookieManager must be touched on the main thread
-                    withContext(Dispatchers.Main) {
-                        runCatching {
-                            android.webkit.CookieManager.getInstance().apply {
-                                removeAllCookies(null); removeSessionCookies(null); flush()
-                            }
-                        }
-                    }
-                }
-                when (app) {
-                    Apps.TRAE -> {
-                        val j = withContext(Dispatchers.IO) { RootCtl.traeLoginUrl() }
-                        traeUrl = j?.get("url")?.asString
-                        if (traeUrl == null) result = "❌ 生成授权链接失败" else activeFlow = "trae"
-                    }
-                    Apps.WB -> {
-                        val j = withContext(Dispatchers.IO) { RootCtl.wbStart() }
-                        wbState = j?.get("state")?.asString
-                        wbUrl = j?.get("auth_url")?.asString
-                        if (wbUrl == null) result = "❌ 获取登录链接失败" else activeFlow = "wb"
-                    }
-                }
-            }
-        }
-
-        // 浏览器授权：WebView 渲染 www.trae.cn/authorization 会白屏（React SPA + 风控 SDK，
-        // 桌面 UA/WebView 环境下不出内容），而系统浏览器一切正常。所以这条路改为：
-        // 起本机 17388 监听 → 系统浏览器打开授权页 → 浏览器重定向回 127.0.0.1:17388 时由监听接住。
-        // url != null 时复用 WebView 已经生成的授权链接（避免两套 state 打架）。
-        fun startBrowserFlow(url: String? = null) {
+        // 浏览器授权（Trae）：起本机 17388 监听 → 系统浏览器打开授权页 →
+        // 浏览器重定向回 127.0.0.1:17388 时由监听接住回调。
+        fun startBrowserFlow() {
             catcher?.stop()
             val c = TraeLoginCatcher(
                 onCallback = { cb -> finishTraeLogin(cb) },
@@ -827,16 +797,6 @@ fun AccountsPage() {
             )
             c.start()
             catcher = c
-            fun open(u: String) {
-                traeUrl = u
-                if (openUrlInBrowser(u)) {
-                    activeFlow = "trae-browser"
-                } else {
-                    c.stop(); catcher = null
-                    result = "❌ 打不开浏览器"
-                }
-            }
-            if (url != null) { open(url); return }
             scope.launch {
                 val j = withContext(Dispatchers.IO) { RootCtl.traeLoginUrl() }
                 val u = j?.get("url")?.asString
@@ -845,38 +805,95 @@ fun AccountsPage() {
                     result = "❌ 生成授权链接失败"
                     return@launch
                 }
-                open(u)
+                traeUrl = u
+                if (openUrlInBrowser(u)) {
+                    activeFlow = "trae"
+                } else {
+                    c.stop(); catcher = null
+                    result = "❌ 打不开浏览器"
+                }
             }
         }
 
-        // 浏览器授权进行中：应用自己等回调，这里只给状态 + 重开浏览器的入口
-        if (activeFlow == "trae-browser") {
+        // 浏览器授权（WorkBuddy）：wb-start 拿 state + auth_url → 系统浏览器打开 →
+        // 应用每 3 秒 wb-poll 一次直到 token 落库（最长 5 分钟）。
+        fun startWbBrowserFlow() {
+            wbPollJob?.cancel(); wbPollJob = null
+            scope.launch {
+                val j = withContext(Dispatchers.IO) { RootCtl.wbStart() }
+                val st = j?.get("state")?.asString
+                val u = j?.get("auth_url")?.asString
+                if (st == null || u == null) {
+                    result = "❌ 获取登录链接失败"
+                    return@launch
+                }
+                wbState = st
+                wbUrl = u
+                if (!openUrlInBrowser(u)) {
+                    result = "❌ 打不开浏览器"
+                    return@launch
+                }
+                activeFlow = "wb"
+                wbPollJob = scope.launch {
+                    repeat(100) {
+                        val r = withContext(Dispatchers.IO) { RootCtl.wbPoll(st) }
+                        val o = r.json()
+                        if (o?.get("pending")?.asBoolean == true) {
+                            kotlinx.coroutines.delay(3000)
+                        } else {
+                            result = if (o?.get("ok")?.asBoolean == true) {
+                                "✅ WorkBuddy 登录成功：" + (o["user_id"]?.asString ?: "")
+                            } else {
+                                "❌ " + r.stdout.take(160)
+                            }
+                            closeFlow()
+                            refresh()
+                            return@launch
+                        }
+                    }
+                    result = "❌ 登录超时（5 分钟内未完成授权），请重试"
+                    closeFlow()
+                }
+            }
+        }
+
+        // 浏览器授权进行中：Trae 等本机 17388 回调；WorkBuddy 轮询 wb-poll。
+        if (activeFlow != null) {
+            val isTrae = activeFlow == "trae"
             WindowDialog(
                 show = true,
-                title = "浏览器授权",
-                onDismissRequest = { catcher?.stop(); catcher = null; closeFlow() },
+                title = if (isTrae) "浏览器授权" else "WorkBuddy 浏览器登录",
+                onDismissRequest = { if (isTrae) catcher?.stop(); catcher = null; closeFlow() },
             ) {
                 Column(Modifier.fillMaxWidth()) {
                     Text(
-                        "已在浏览器打开 Trae 授权页。登录完成后浏览器会跳回本机，这里随即显示结果。",
+                        if (isTrae) {
+                            "已在浏览器打开 Trae 授权页。登录完成后浏览器会跳回本机，这里随即显示结果。"
+                        } else {
+                            "已在浏览器打开 WorkBuddy 登录页。完成授权后这里会自动显示结果。"
+                        },
                         style = MiuixTheme.textStyles.body2,
                         color = MiuixTheme.colorScheme.onSurface,
                         modifier = Modifier.padding(bottom = 8.dp),
                     )
                     Text(
-                        "浏览器没自动打开的话，点下面按钮重试；授权页里若提示跳转失败，属正常，回到这里等结果即可。",
+                        if (isTrae) {
+                            "浏览器没自动打开的话，点下面按钮重试；授权页里若提示跳转失败，属正常，回到这里等结果即可。"
+                        } else {
+                            "浏览器没自动打开的话，点下面按钮重试；等待超过 5 分钟会自动结束，重新点登录即可。"
+                        },
                         style = MiuixTheme.textStyles.footnote2,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(bottom = 12.dp),
                     )
                     TextButton(
                         text = "重新打开浏览器",
-                        onClick = { traeUrl?.let { openUrlInBrowser(it) } },
+                        onClick = { (if (isTrae) traeUrl else wbUrl)?.let { openUrlInBrowser(it) } },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     TextButton(
                         text = "取消",
-                        onClick = { catcher?.stop(); catcher = null; closeFlow() },
+                        onClick = { if (isTrae) catcher?.stop(); catcher = null; closeFlow() },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -884,46 +901,6 @@ fun AccountsPage() {
             return@StatusGate
         }
 
-        // Full-screen login webview (same behavior as the removed tab)
-        if (activeFlow != null) {
-            EmbeddedLoginWebview(
-                url = traeUrl ?: wbUrl.orEmpty(),
-                title = when (activeFlow) {
-                    "trae" -> "Trae 登录"
-                    else -> "WorkBuddy 登录"
-                },
-                onClose = { closeFlow() },
-                onTraeCallback = { cbUrl -> finishTraeLogin(cbUrl) },
-                // WebView 白屏时的退路：起本机监听 + 交给系统浏览器，回调由监听接住
-                onOpenInBrowser = { u -> startBrowserFlow(u) },
-                onWbFinish = {
-                    scope.launch {
-                        val st = wbState
-                        if (st == null) { result = "❌ 会话丢失，请重试"; closeFlow(); return@launch }
-                        var last = ""
-                        repeat(12) {
-                            val r = withContext(Dispatchers.IO) { RootCtl.wbPoll(st) }
-                            val j = r.json()
-                            if (j?.get("pending")?.asBoolean == true) {
-                                last = "等待登录完成…"
-                                kotlinx.coroutines.delay(3000)
-                            } else {
-                                result = when {
-                                    j?.get("ok")?.asBoolean == true -> "✅ WorkBuddy 登录成功：${j?.get("user_id")?.asString}"
-                                    else -> "❌ ${r.stdout.take(160)}"
-                                }
-                                closeFlow()
-                                refresh()
-                                return@launch
-                            }
-                        }
-                        result = "❌ 轮询超时（$last）"
-                        closeFlow()
-                    }
-                },
-            )
-            return@StatusGate
-        }
 
         Box(Modifier.fillMaxSize()) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
@@ -1071,70 +1048,14 @@ fun AccountsPage() {
                 onDismissRequest = { showAddSheet = false },
             ) {
                 Column(Modifier.padding(horizontal = 8.dp).padding(bottom = 12.dp)) {
-                    SwitchPreference(
-                        title = "清除原有 Cookie",
-                        summary = "登录前清空 WebView 已保存的 Cookie（多账号推荐开启）",
-                        checked = clearCookies,
-                        onCheckedChange = { clearCookies = it },
-                    )
-                    Spacer(Modifier.height(4.dp))
                     // compact platform rows: name only, whole row tappable,
                     // light background hints the row is selectable
                     val rowBg = MiuixTheme.colorScheme.surfaceContainer
-                    // Trae 给两条路：应用内 WebView（旧路径，可能白屏）与浏览器授权（白屏时的可靠路径，
-                    // 由应用自己在 127.0.0.1:17388 接回调）。WorkBuddy 走扫码/轮询，不受影响。
+                    // v0.5.45: 登录入口只剩「点一下 → 打开系统浏览器」；应用内 WebView、
+                    // 粘贴 JWT、本机导入/自检都从 App 移除（CLI 子命令仍留给命令行用）。
                     listOf(
-                        Triple("Trae", "应用内登录") { startFlow(Apps.TRAE) },
-                        Triple("Trae", "浏览器授权（应用内白屏时用这个）") { startBrowserFlow() },
-                        Triple("Trae", "粘贴 JWT 登录（不经过网页）") { showJwtDialog = true },
-                        Triple("Trae", "从本机 Trae 客户端导入（先读凭证文件，读不到再读运行中进程内存）") {
-                            result = "正在扫描本机 Trae 客户端数据…"
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) { RootCtl.traeImportLocal() }
-                                val obj = res.json()
-                                result = if (obj?.get("ok")?.asBoolean == true) {
-                                    refresh()
-                                    val uid = obj["user_id"]?.asString ?: "?"
-                                    val src = obj["source"]?.asString?.substringAfterLast('/') ?: "-"
-                                    val via = obj["via"]?.asString ?: "files"
-                                    val how = if (via == "proc") "运行中进程内存" else "凭证文件 $src"
-                                    "✅ 已从本机 Trae 客户端导入：$uid（来源：$how）"
-                                } else {
-                                    "⚠️ " + (obj?.get("error")?.asString ?: res.stdout.takeLast(200))
-                                }
-                            }
-                        },
-                        Triple("WorkBuddy", "扫码 / 网页登录") { startFlow(Apps.WB) },
-                        Triple("Trae", "导入自检（看扫了哪些目录 / 进程）") {
-                            result = "正在自检…"
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) { RootCtl.traeImportProbe() }
-                                val obj = res.json()
-                                result = if (obj?.get("ok")?.asBoolean == true) {
-                                    val dirs = obj.getAsJsonArray("app_dirs")?.map { d ->
-                                        val o = d.asJsonObject
-                                        val nm = (o["path"]?.asString ?: "?")
-                                            .substringAfterLast('/').substringAfterLast('\\')
-                                        nm + " 文件 " + (o["files"]?.asInt ?: 0) +
-                                            " / " + ((o["bytes"]?.asLong ?: 0L) / 1024) +
-                                            " KB，命中 " + (o["hits"]?.asInt ?: 0)
-                                    }?.take(4)?.joinToString("；").orEmpty().ifBlank { "无" }
-                                    val procs = obj.getAsJsonArray("processes")?.mapNotNull { e ->
-                                        val o = e.asJsonObject
-                                        if (o["matched"]?.asBoolean != true) {
-                                            null
-                                        } else {
-                                            "pid " + (o["pid"]?.asInt ?: 0) + " " +
-                                                (o["cmdline"]?.asString ?: "").take(36) +
-                                                " mem=" + (o["mem"]?.asString ?: "?")
-                                        }
-                                    }?.take(4)?.joinToString("；").orEmpty().ifBlank { "无匹配进程" }
-                                    "🔍 目录：" + dirs + "\n🔍 进程：" + procs
-                                } else {
-                                    "⚠️ " + (obj?.get("error")?.asString ?: res.stdout.takeLast(200))
-                                }
-                            }
-                        },
+                        Triple("Trae", "用浏览器登录（授权完成后自动返回）") { startBrowserFlow() },
+                        Triple("WorkBuddy", "用浏览器登录（授权完成后自动返回）") { startWbBrowserFlow() },
                     ).forEach { (label, hint, action) ->
                         Row(
                             Modifier
@@ -1165,71 +1086,7 @@ fun AccountsPage() {
             }
         }
 
-        // 粘贴 JWT 登录：不经过授权页，直接把凭证交给 daemon 建账号
-        if (showJwtDialog) {
-            WindowDialog(
-                show = true,
-                title = "粘贴 JWT 登录",
-                onDismissRequest = { if (!jwtBusy) showJwtDialog = false },
-            ) {
-                Column(Modifier.fillMaxWidth()) {
-                    Text(
-                        "把 Trae 客户端里的 Cloud-IDE-JWT 粘进来即可，不需要打开网页授权页。",
-                        style = MiuixTheme.textStyles.footnote2,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(bottom = 8.dp),
-                    )
-                    TextField(
-                        value = jwtText,
-                        onValueChange = { jwtText = it },
-                        label = "JWT（可带 Cloud-IDE-JWT / Bearer 前缀）",
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    TextField(
-                        value = jwtName,
-                        onValueChange = { jwtName = it },
-                        label = "昵称（可留空）",
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (jwtError.isNotEmpty()) {
-                        Text(
-                            jwtError,
-                            style = MiuixTheme.textStyles.footnote2,
-                            color = MiuixTheme.colorScheme.error,
-                            modifier = Modifier.padding(vertical = 8.dp),
-                        )
-                    }
-                    TextButton(
-                        text = if (jwtBusy) "导入中…" else "确定",
-                        enabled = !jwtBusy && jwtText.isNotBlank(),
-                        onClick = {
-                            scope.launch {
-                                jwtBusy = true
-                                jwtError = ""
-                                val rr = withContext(Dispatchers.IO) { RootCtl.traeAddJwt(jwtText, jwtName) }
-                                val jj = rr.json()
-                                jwtBusy = false
-                                if (jj != null && jj.get("ok")?.asBoolean == true) {
-                                    result = "✅ 已导入 Trae 账号：" + (jj.get("user_id")?.asString ?: "")
-                                    showJwtDialog = false
-                                    jwtText = ""
-                                    jwtName = ""
-                                    refresh()
-                                } else {
-                                    jwtError = jj?.get("error")?.asString ?: rr.stdout.take(200)
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    TextButton(
-                        text = "取消",
-                        onClick = { showJwtDialog = false },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-        }
+
     }
 }
 
@@ -1240,415 +1097,6 @@ private fun CharChip(label: String, selected: Boolean, onClick: () -> Unit) {
         onClick = onClick,
         colors = if (selected) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors(),
     )
-}
-
-/** Full-screen embedded webview with a Miuix-style top bar and a finish button
- *  for poll-based flows. Trae needs no button — the redirect intercept finishes it. */
-@Composable
-private fun EmbeddedLoginWebview(
-    url: String,
-    title: String,
-    onClose: () -> Unit,
-    onTraeCallback: (String) -> Unit,
-    onOpenInBrowser: (String) -> Unit,
-    onWbFinish: () -> Unit,
-) {
-    // 全屏 Dialog 承载登录页：Composable 里普通的 if 层只能盖住页面内容区，
-    // 盖不住 Scaffold 的 topBar（用户反馈「进入网页登录后『日志』顶栏还在」）。
-    // Dialog 独立窗口，天然覆盖整屏，且自身有窗口背景，不会与下层合成导致闪屏。
-    androidx.compose.ui.window.Dialog(
-        onDismissRequest = onClose,
-        properties = androidx.compose.ui.window.DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        LoginWebviewContent(
-            url = url,
-            title = title,
-            onClose = onClose,
-            onTraeCallback = onTraeCallback,
-            onOpenInBrowser = onOpenInBrowser,
-            onWbFinish = onWbFinish,
-        )
-    }
-}
-
-@Composable
-private fun LoginWebviewContent(
-    url: String,
-    title: String,
-    onClose: () -> Unit,
-    onTraeCallback: (String) -> Unit,
-    onOpenInBrowser: (String) -> Unit,
-    onWbFinish: () -> Unit,
-) {
-    val isWb = title.startsWith("WorkBuddy")
-    val context = RootCtlAppContextHolder.context
-    var progress by remember(url) { mutableStateOf(0) }
-    var doneLoading by remember(url) { mutableStateOf(false) }
-    var lastError by remember(url) { mutableStateOf("") }
-    var currentUrl by remember(url) { mutableStateOf(url) }
-    var consoleLog by remember(url) { mutableStateOf("") }
-    // 诊断默认收起：以前日志常驻并占掉大半个页面，登录表单根本没地方显示（用户反馈）
-    var showDiag by remember(url) { mutableStateOf(false) }
-    // 子资源的失败（HTTP 4xx/5xx 与传输层 errorCode）：风控拒绝时表现为
-    // 「页面白 + Network request failed」，这里是罪证
-    var failures by remember(url) { mutableStateOf(listOf<String>()) }
-    // 页面自己报的「被拒 URL」（JS 里 fetch/XHR 失败时记下的完整 URL）——风控拒绝时
-    var jsFails by remember(url) { mutableStateOf(listOf<String>()) }
-    // WebView 实际去过的 host（含子资源），用来对照到底是哪个域被拦
-    var hostsSeen by remember(url) { mutableStateOf(listOf<String>()) }
-    // 401/403 常见于 WAF：先访问站点首页拿 cookie，再回登录页重试一次（只重试一次）
-    var warmRetried by remember(url) { mutableStateOf(false) }
-    var pendingRetry by remember(url) { mutableStateOf<String?>(null) }
-    // UA 三档：默认用「不带 wv 标记的 Chrome 手机 UA」。WebView 默认 UA 里带 "; wv)"，
-    // 字节的风控 SDK 见到 wv 会直接判成非浏览器环境（白屏 + Network request failed）。
-    var uaMode by remember(url) { mutableIntStateOf(0) }
-    var reloadTick by remember(url) { mutableIntStateOf(0) }
-    val deviceUa = remember(url) { android.webkit.WebSettings.getDefaultUserAgent(context) }
-    val chromeMobileUa =
-        "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) " +
-            "Chrome/126.0.0.0 Mobile Safari/537.36"
-    val desktopUa =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-            "Chrome/126.0.0.0 Safari/537.36"
-    val uaLabel = when (uaMode) {
-        0 -> "UA:Chrome手机"
-        1 -> "UA:设备原样"
-        else -> "UA:桌面"
-    }
-    fun currentUa(): String = when (uaMode) {
-        0 -> chromeMobileUa
-        1 -> deviceUa
-        else -> desktopUa
-    }
-    fun diagText(): String = "URL: " + currentUrl +
-        "\nUA: " + currentUa() +
-        "\nERR: " + lastError.ifBlank { "无" } +
-        "\nFAIL: " + (if (failures.isEmpty()) "无" else failures.joinToString(" ; ")) +
-        "\nJS拒绝: " + (if (jsFails.isEmpty()) "无" else jsFails.joinToString(" ; ")) +
-        "\nHOSTS: " + (if (hostsSeen.isEmpty()) "无" else hostsSeen.joinToString(", ")) +
-        "\nLOG:\n" + consoleLog
-
-    // Dialog 窗口默认透明 + WebView 白底，首帧合成会闪；给实心底色并让开系统栏。
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(MiuixTheme.colorScheme.surface)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TextButton(text = "关闭", onClick = onClose)
-            Text(
-                title,
-                style = MiuixTheme.textStyles.body2,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                modifier = Modifier.weight(1f),
-            )
-            // UA 三档切到诊断面板里（顶栏要留给标题和网页，别拿按钮占满一行）
-            TextButton(text = if (showDiag) "收起诊断" else "诊断", onClick = { showDiag = !showDiag })
-            TextButton(text = "浏览器", onClick = { onOpenInBrowser(currentUrl) })
-        }
-        if (isWb) {
-            TextButton(text = "我已登录", onClick = { onWbFinish() }, modifier = Modifier.fillMaxWidth())
-        }
-        if (!doneLoading) {
-            LinearProgressIndicator(
-                progress = if (progress in 1..99) progress / 100f else null,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        val webView = remember(url) {
-            android.webkit.WebView(context).apply {
-                setBackgroundColor(android.graphics.Color.WHITE)
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.databaseEnabled = true
-                settings.userAgentString = currentUa()
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                settings.setSupportMultipleWindows(true)
-                settings.javaScriptCanOpenWindowsAutomatically = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
-                // 登录要跨子域读写 cookie：第三方 cookie 必须放行，并立刻落盘
-                val cm = android.webkit.CookieManager.getInstance()
-                cm.setAcceptCookie(true)
-                cm.setAcceptThirdPartyCookies(this, true)
-                cm.flush()
-                webViewClient = object : android.webkit.WebViewClient() {
-                    override fun shouldOverrideUrlLoading(
-                        view: android.webkit.WebView,
-                        request: android.webkit.WebResourceRequest,
-                    ): Boolean {
-                        val u = request.url
-                        // looopback 回调 = Trae 登录成功，交给 trae-callback 落库
-                        if (u.host == "127.0.0.1" || u.host == "localhost") {
-                            onTraeCallback(u.toString())
-                            view.stopLoading()
-                            return true
-                        }
-                        // weixin:// 之类的非 http(s) 交给系统
-                        if (u.scheme != "https" && u.scheme != "http") {
-                            runCatching {
-                                context.startActivity(
-                                    android.content.Intent(android.content.Intent.ACTION_VIEW, u)
-                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
-                            }
-                            return true
-                        }
-                        currentUrl = u.toString()
-                        return false
-                    }
-
-                    // 记录 WebView 实际请求过的 host（含子资源）：和 JS 拒绝列表对照，
-                    // 就能看出是哪个域被拦（DNS 污染 / 风控）
-                    override fun shouldInterceptRequest(
-                        view: android.webkit.WebView,
-                        request: android.webkit.WebResourceRequest,
-                    ): android.webkit.WebResourceResponse? {
-                        val h = request.url.host
-                        if (h != null && !request.isForMainFrame) {
-                            val seen = hostsSeen
-                            if (!seen.contains(h)) hostsSeen = (seen + h).takeLast(10)
-                        }
-                        return null
-                    }
-
-                    override fun onReceivedHttpError(
-                        view: android.webkit.WebView,
-                        request: android.webkit.WebResourceRequest,
-                        errorResponse: android.webkit.WebResourceResponse,
-                    ) {
-                        if (request.isForMainFrame) {
-                            lastError = "HTTP " + errorResponse.statusCode + " — " + request.url
-                            // 401/403：先访问站点首页拿会话 cookie，再回来重试一次
-                            val code = errorResponse.statusCode
-                            if ((code == 401 || code == 403) && !warmRetried) {
-                                val host = request.url.host
-                                if (host != null) {
-                                    warmRetried = true
-                                    pendingRetry = request.url.toString()
-                                    view.loadUrl(request.url.scheme + "://" + host + "/")
-                                }
-                            }
-                        } else {
-                            // 子资源失败也记下来：白屏多半是这些 API 被拒
-                            val host = request.url.host ?: "?"
-                            val entry = host + " " + errorResponse.statusCode
-                            failures = (failures + entry).distinct().takeLast(4)
-                        }
-                    }
-
-                    override fun onReceivedError(
-                        view: android.webkit.WebView,
-                        request: android.webkit.WebResourceRequest,
-                        error: android.webkit.WebResourceError,
-                    ) {
-                        if (request.isForMainFrame) {
-                            lastError = "${error.description} (code=${error.errorCode}) — $currentUrl"
-                        } else {
-                            // 传输层失败（DNS/TLS/连接被拒）：JS 那边只会报 Network request failed，
-                            // 真正的原因是这条，连 host + errorCode 一起留给诊断
-                            val host = request.url.host ?: "?"
-                            failures = (failures + (host + " netErr=" + error.errorCode)).distinct().takeLast(4)
-                        }
-                    }
-
-                    override fun onPageStarted(
-                        view: android.webkit.WebView,
-                        u: String?,
-                        favicon: android.graphics.Bitmap?,
-                    ) {
-                        super.onPageStarted(view, u, favicon)
-                        doneLoading = false
-                        lastError = ""
-                        failures = listOf()
-                        jsFails = listOf()
-                        hostsSeen = listOf()
-                        // 尽早挂钩子：页面 boot 阶段抛错也能抓到；同时包一层 fetch/XHR，
-                        // 把「失败的那个 URL」记下来（JS 只报 Network request failed，没 URL）
-                        runCatching {
-                            view.evaluateJavascript(
-                                "window.__tcErr=[];" +
-                                    "window.__tcNetFail=[];" +
-                                    "window.addEventListener('error',function(e){window.__tcErr.push(String(e.message))});" +
-                                    "window.addEventListener('unhandledrejection',function(e){window.__tcErr.push('rej:'+String(e.reason))});" +
-                                    "(function(){try{var of=window.fetch;if(of){window.fetch=function(i){var u=(typeof i==='string')?i:((i&&i.url)||'');" +
-                                    "return of.apply(this,arguments).catch(function(e){try{window.__tcNetFail.push(String(u).slice(0,120)+' :: fetch '+(e&&e.message||e));}catch(x){}throw e;});};}}catch(e){}" +
-                                    "try{var oo=XMLHttpRequest.prototype.open,os=XMLHttpRequest.prototype.send;" +
-                                    "XMLHttpRequest.prototype.open=function(m,u){this.__tcU=u;return oo.apply(this,arguments);};" +
-                                    "XMLHttpRequest.prototype.send=function(){var x=this;" +
-                                    "x.addEventListener('error',function(){try{window.__tcNetFail.push(String(x.__tcU).slice(0,120)+' :: xhr error');}catch(e){}});" +
-                                    "x.addEventListener('loadend',function(){try{if(x.status===0){window.__tcNetFail.push(String(x.__tcU).slice(0,120)+' :: xhr status0');}}catch(e){}});" +
-                                    "return os.apply(this,arguments);};}catch(e){}})();",
-                                null,
-                            )
-                        }
-                    }
-
-                    override fun onPageFinished(view: android.webkit.WebView, u: String?) {
-                        doneLoading = true
-                        // 首页暖场完成后回到原来的登录 URL（与当前 URL 不同才跳）
-                        val retry = pendingRetry
-                        if (retry != null && retry != u) {
-                            pendingRetry = null
-                            view.loadUrl(retry)
-                            return
-                        }
-                        // 白屏判定：主框架加载完但 body 里没有文字 = 渲染失败
-                        runCatching {
-                            view.evaluateJavascript(
-                                "(function(){var n=document.body?document.body.innerText.length:-1;" +
-                                    "var e=(window.__tcErr||[]).slice(0,3).join(' / ');" +
-                                    "var f=(window.__tcNetFail||[]).slice(0,4).join(' / ');" +
-                                    "return n+'|'+e+'|'+f})()",
-                            ) { raw ->
-                                val s = (raw ?: "").trim().trim('"')
-                                val parts = s.split("|", limit = 3)
-                                val textLen = parts.getOrNull(0)?.toIntOrNull() ?: -1
-                                val netFails = parts.getOrNull(2).orEmpty().split(" / ")
-                                    .map { it.trim() }.filter { it.isNotEmpty() }
-                                if (netFails.isNotEmpty()) jsFails = netFails.takeLast(4)
-                                if (textLen <= 0) {
-                                    val jsErr = parts.getOrNull(1).orEmpty().trim().ifBlank { "无" }
-                                    val http = if (failures.isEmpty()) "" else "；失败请求：" + failures.joinToString(", ")
-                                    val net = if (jsFails.isEmpty()) "" else "；JS 拒绝：" + jsFails.joinToString(", ")
-                                    lastError = "页面已加载但没有内容（渲染失败）。JS 报错：" + jsErr + http + net
-                                }
-                            }
-                        }
-                    }
-                }
-                webChromeClient = object : android.webkit.WebChromeClient() {
-                    override fun onProgressChanged(view: android.webkit.WebView?, newProgress: Int) {
-                        progress = newProgress
-                    }
-
-                    override fun onConsoleMessage(msg: android.webkit.ConsoleMessage?): Boolean {
-                        if (msg != null) {
-                            val line = "[" + msg.messageLevel() + "] " + msg.message()
-                            consoleLog = (consoleLog + "\n" + line).trim().lines().takeLast(6).joinToString("\n")
-                        }
-                        return true
-                    }
-
-                    override fun onCreateWindow(
-                        view: android.webkit.WebView?,
-                        isDialog: Boolean,
-                        isUserGesture: Boolean,
-                        resultMsg: android.os.Message?,
-                    ): Boolean {
-                        val opener = view ?: return false
-                        val bridge = android.webkit.WebView(opener.context)
-                        bridge.webViewClient = object : android.webkit.WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                v: android.webkit.WebView,
-                                r: android.webkit.WebResourceRequest,
-                            ): Boolean {
-                                opener.loadUrl(r.url.toString())
-                                v.destroy()
-                                return true
-                            }
-                        }
-                        (resultMsg?.obj as? android.webkit.WebView.WebViewTransport)?.webView = bridge
-                        resultMsg?.sendToTarget()
-                        return true
-                    }
-                }
-                loadUrl(url)
-            }
-        }
-        // 切 UA 后立刻重载（不动实例，保留 cookie/登录态）
-        LaunchedEffect(uaMode, reloadTick) {
-            val target = currentUa()
-            if (webView.settings.userAgentString != target) {
-                webView.settings.userAgentString = target
-            }
-            webView.reload()
-        }
-        // 登录页拿满剩余高度：以前 fillMaxSize 在 Column 里会溢出，页面被上方日志挤没
-        AndroidView(
-            factory = { webView },
-            modifier = Modifier.weight(1f).fillMaxWidth().background(MiuixTheme.colorScheme.surface),
-        )
-        // 豆包登录页被风控 SDK 卡死时，它自己在 extra_login_methods 里给的替代入口是
-        // 「使用 TRAE 账号登录」（console.enterprise.trae.cn），这里直接摆到页面上
-        if (currentUrl.contains("accounts.doubao.com")) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "豆包页加载不出来？",
-                    style = MiuixTheme.textStyles.footnote2,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = "改用 TRAE 账号登录",
-                    onClick = { webView.loadUrl("https://console.enterprise.trae.cn/login") },
-                )
-            }
-        }
-        if (lastError.isNotEmpty()) {
-            Text(
-                lastError,
-                style = MiuixTheme.textStyles.footnote2,
-                color = MiuixTheme.colorScheme.error,
-                maxLines = 3,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-            )
-        }
-        if (showDiag) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .background(MiuixTheme.colorScheme.surfaceContainer)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("诊断", style = MiuixTheme.textStyles.footnote2, modifier = Modifier.weight(1f))
-                    // 三档循环切换 UA；切完立刻重载（复用同一个 WebView，cookie 不丢）
-                    TextButton(text = uaLabel, onClick = { uaMode = (uaMode + 1) % 3; reloadTick++ })
-                    TextButton(
-                        text = "复制",
-                        onClick = {
-                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                                as? android.content.ClipboardManager
-                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("trae-login-diag", diagText()))
-                        },
-                    )
-                }
-                Text(
-                    "FAIL: " + (if (failures.isEmpty()) "无" else failures.joinToString(" ; ")) + "\n" +
-                        "JS拒绝: " + (if (jsFails.isEmpty()) "无" else jsFails.joinToString(" ; ")) + "\n" +
-                        "HOSTS: " + (if (hostsSeen.isEmpty()) "无" else hostsSeen.joinToString(", ")) + "\n" +
-                        consoleLog.ifBlank { "（暂无 console 输出）" },
-                    style = MiuixTheme.textStyles.footnote2,
-                    fontFamily = FontFamily.Monospace,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    maxLines = 8,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 128.dp)
-                        .verticalScroll(rememberScrollState()),
-                )
-            }
-        }
-        DisposableEffect(url) {
-            onDispose { webView.destroy() }
-        }
-    }
 }
 
 object RootCtlAppContextHolder {

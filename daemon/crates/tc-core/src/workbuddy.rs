@@ -618,8 +618,10 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
         "[{now_txt}] [wb] 成功{ok}/已签到{already}/失败{failed}/总计{}",
         accounts.len()
     ));
-    sink.emit(&Event::done(ok, already, failed));
-    Event::done(ok, already, failed).to_json()
+    // v0.5.45: WorkBuddy has no cooldown-skip bucket → skipped is always 0.
+    let skipped = 0usize;
+    sink.emit(&Event::done_with_skip(ok, already, failed, skipped));
+    Event::done_with_skip(ok, already, failed, skipped).to_json()
 }
 
 fn persist_creds(store: &Store, file: &mut crate::store::AccountsFile, uid: &str, creds: &Creds) {

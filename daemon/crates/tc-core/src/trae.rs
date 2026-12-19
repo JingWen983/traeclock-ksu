@@ -469,13 +469,15 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
         line.push_str(&format!(" | 告警: {}", warnings.join("; ")));
     }
     store.append_checkin_log(&line);
-    store.append_event(&Event::done(ok, already, failed).to_line());
+    // v0.5.45: skipped counts cooldown-skipped accounts and now travels in the
+    // done payload (store::record_round reads it for last_rounds.skipped).
+    store.append_event(&Event::done_with_skip(ok, already, failed, skipped_cooldown).to_line());
 
-    let done = Event::done(ok, already, failed).to_json();
+    let done = Event::done_with_skip(ok, already, failed, skipped_cooldown).to_json();
     sink.emit(&Event {
         kind: "done".into(),
         fields: json!({
-            "ok": ok, "already": already, "failed": failed,
+            "ok": ok, "already": already, "failed": failed, "skipped": skipped_cooldown,
             "results": results, "warnings": warnings,
         }),
     });

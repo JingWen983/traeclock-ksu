@@ -132,15 +132,10 @@ object RootCtl {
 
     fun traeCallback(url: String): CtlResult = call("trae-callback", url)
 
-    /** 粘贴 JWT 登录：daemon 从 payload 解出 user_id 直接建账号，完全跳过网页授权页。 */
-    fun traeAddJwt(jwt: String, name: String = ""): CtlResult =
-        if (name.isBlank()) call("trae-add-jwt", jwt) else call("trae-add-jwt", jwt, name)
-
-    /** 从本机已登录的 Trae 客户端数据里直接导入 JWT（免网页，root 读 data/data 下带 trae 的包）。 */
-    fun traeImportLocal(): CtlResult = callLong("trae-import-local")
-
-    /** 导入自检：只报「扫了哪些目录/进程、读不读得动」，不返回 token。 */
-    fun traeImportProbe(): CtlResult = callLong("trae-import-probe")
+    // v0.5.45: traeAddJwt / traeImportLocal / traeImportProbe wrappers removed —
+    // the app only logs in through the system browser now. The matching daemon
+    // CLI subcommands (trae-add-jwt / trae-import-local / trae-import-probe) stay
+    // available for command-line use.
 
     fun traeRefresh(uid: String): CtlResult = call("trae-refresh", uid)
 
