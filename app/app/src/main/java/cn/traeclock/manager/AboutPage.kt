@@ -48,7 +48,10 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowDialog
+import top.yukonga.miuix.kmp.glass.GlassDialog
+import top.yukonga.miuix.kmp.glass.GlassDialogButton
+import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
+import top.yukonga.miuix.kmp.glass.GlassCard
 
 /** Repository / project links shown on the About page. */
 private const val REPO_URL = "https://github.com/JingWen983/traeclock-ksu"
@@ -138,9 +141,8 @@ fun AboutPage() {
             item { Spacer(Modifier.height(logoHeight + 44.dp)) }
 
             item {
-                Card(
+                AppCard(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                    colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                 ) {
                     Column {
                         ArrowPreference(
@@ -158,9 +160,8 @@ fun AboutPage() {
             }
 
             item {
-                Card(
+                AppCard(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                    colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                 ) {
                     Column {
                         ArrowPreference(
@@ -178,9 +179,8 @@ fun AboutPage() {
             }
 
             item {
-                Card(
+                AppCard(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                    colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                 ) {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                         InfoLine("管理器版本", "$versionName ($versionCode)")
@@ -192,9 +192,8 @@ fun AboutPage() {
             }
 
             item {
-                Card(
+                AppCard(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                 ) {
                     Text(
                         "全部数据保存在本机，不上传任何服务器。\n" +
@@ -258,10 +257,11 @@ fun AboutPage() {
         }
     }
 
-    WindowDialog(
+    GlassDialog(
         show = showCredits,
         title = "上游项目与致谢",
         onDismissRequest = { showCredits = false },
+        backdrop = LocalAppBackdrop.current,
     ) {
         Column(
             Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -279,11 +279,11 @@ fun AboutPage() {
                 style = MiuixTheme.textStyles.footnote1,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             )
-            TextButton(
-                text = "关闭",
+            GlassDialogButton(
                 onClick = { showCredits = false },
                 modifier = Modifier.fillMaxWidth(),
-            )
+                role = GlassDialogButtonRole.Primary,
+            ) { Text("关闭") }
         }
     }
 }
@@ -305,19 +305,19 @@ private fun CreditLine(
     url: String,
     uriHandler: androidx.compose.ui.platform.UriHandler,
 ) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable { uriHandler.openUri(url) }
-            .padding(horizontal = 4.dp, vertical = 6.dp),
+    // v0.5.46: 致谢条目也是 GlassCard(onClick)——放在 GlassDialog 玻璃面上仍是一块可点的玻璃。
+    GlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        onClick = { uriHandler.openUri(url) },
     ) {
-        Text(
-            name,
-            style = MiuixTheme.textStyles.body1,
-            color = MiuixTheme.colorScheme.primary,
-            modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
-        )
-        Text(summary, style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp)) {
+            Text(
+                name,
+                style = MiuixTheme.textStyles.body1,
+                color = MiuixTheme.colorScheme.primary,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+            )
+            Text(summary, style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        }
     }
 }

@@ -21,6 +21,23 @@ import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.GlassNavigationBar
 import top.yukonga.miuix.kmp.glass.GlassNavigationItem
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
+import top.yukonga.miuix.kmp.blur.Backdrop
+import top.yukonga.miuix.kmp.glass.GlassDialog
+import top.yukonga.miuix.kmp.glass.GlassDialogButton
+import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
+import top.yukonga.miuix.kmp.glass.GlassBottomSheet
+import top.yukonga.miuix.kmp.glass.GlassFloatingActionButton
+import top.yukonga.miuix.kmp.glass.GlassCard
+import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
+import top.yukonga.miuix.kmp.glass.GlassTextField
+import top.yukonga.miuix.kmp.glass.glassShadow
+import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
+import top.yukonga.miuix.kmp.material.GlassShape
+import top.yukonga.miuix.kmp.material.GlassShadows
+import top.yukonga.miuix.kmp.material.drawEdgeStroke
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.captionBar
@@ -97,10 +114,9 @@ val LocalBottomBarSpace = androidx.compose.runtime.staticCompositionLocalOf { 92
  *  场景（如关于页渐变背景的 surface 基底）从这里读，不要直接用 colorScheme.background。
  *  默认值为 null（未提供时由使用方回退到 Miuix 背景/表面色，避免浅色模式误用纯黑）。 */
 val LocalAppBackground = androidx.compose.runtime.staticCompositionLocalOf<Color?> { null }
-/** 卡片（元素）底色。深色 = Miuix surfaceContainer(#242424)，浅色 = #F2F2F2。
- *  Miuix 浅色默认 surfaceContainer 只有 #FCFCFC，配纯白页底肉眼无边界，
- *  统一由这里下发，保证「所有元素都有可见背景」。 */
-val LocalCardColor = androidx.compose.runtime.staticCompositionLocalOf<Color?> { null }
+/** 玻璃表面（弹窗/底栏/下拉/FAB/面板）采样用的 backdrop：根层 layerBackdrop 画的内容。
+ *  库用它做模糊/折射；API < 33 或取不到时由库自带纯色回退。 */
+val LocalAppBackdrop = androidx.compose.runtime.staticCompositionLocalOf<top.yukonga.miuix.kmp.blur.Backdrop?> { null }
 /** Merge a page's base content padding with the scaffold insets (top bar +
  *  bottom bar) so content scrolls UNDER the blurred chrome (HyperNavBar). */
 @Composable
@@ -175,6 +191,9 @@ fun TraeClockApp() {
         var tab by remember { mutableIntStateOf(0) }
         // 关于页：二级页面（顶栏返回、隐藏玻璃底栏），从设置页入口进入
         var showAbout by remember { mutableStateOf(false) }
+        // v0.5.46: 根级 Glass FAB 的状态（账号页 → 添加账号底栏；日志页 → 刷新 tick）
+        var showAddSheet by remember { mutableStateOf(false) }
+        var logRefreshTick by remember { mutableIntStateOf(0) }
         // 系统返回手势在关于页回到设置，而不是直接退出应用
         androidx.activity.compose.BackHandler(enabled = showAbout) { showAbout = false }
         val tabs = listOf("主页", "账号", "日志", "设置")
@@ -191,8 +210,6 @@ fun TraeClockApp() {
         val isDarkTheme = androidx.compose.foundation.isSystemInDarkTheme()
         // 颜色全部来自当前调色板（莫奈取色后即壁纸色系），不写死 hex。
         val appBackground = if (isDarkTheme) Color.Black else MiuixTheme.colorScheme.background
-        val cardColor =
-            if (isDarkTheme) MiuixTheme.colorScheme.surfaceContainer else MiuixTheme.colorScheme.surfaceContainerHigh
 
         // 玻璃要采样的内容层：内容画进 layer，玻璃表面的模糊/折射从它取
         val backdrop = rememberLayerBackdrop {
@@ -251,7 +268,7 @@ fun TraeClockApp() {
                     LocalPageInsets provides innerPadding,
                     LocalBottomBarSpace provides barSpace,
                     LocalAppBackground provides appBackground,
-                    LocalCardColor provides cardColor,
+                    LocalAppBackdrop provides backdrop,
                 ) {
                     Box(
                         Modifier
@@ -276,8 +293,8 @@ fun TraeClockApp() {
                             when (key) {
                                 -1 -> AboutPage()
                                 0 -> HomePage()
-                                1 -> AccountsPage()
-                                2 -> LogPage()
+                                1 -> AccountsPage(showAddSheet = showAddSheet, onShowAddSheetChange = { showAddSheet = it })
+                                2 -> LogPage(refreshTick = logRefreshTick)
                                 else -> SettingsPage(onOpenAbout = { showAbout = true })
                             }
                         }
@@ -302,11 +319,55 @@ fun TraeClockApp() {
                         .padding(horizontal = 14.dp),
                 )
             }
+            // v0.5.46: 根级玻璃 FAB（悬浮在玻璃导航栏上方；按当前页切换「添加账号 / 刷新日志」）
+            if (!showAbout && (tab == 1 || tab == 2)) {
+                GlassFloatingActionButton(
+                    onClick = { if (tab == 1) showAddSheet = true else logRefreshTick++ },
+                    backdrop = backdrop,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 28.dp, bottom = barSpace + 12.dp),
+                ) {
+                    FabIcon(
+                        if (tab == 1) MiuixIcons.Symbol.Add else MiuixIcons.Symbol.Refresh,
+                        if (tab == 1) "添加账号" else "刷新日志",
+                    )
+                }
+            }
         }
     }
 }
 
 // ── shared page scaffold (status gate) ───────────────────────────────────────
+
+/**
+ * v0.5.46 AppCard：Miuix Card 的 miuix-material 玻璃外观替身。
+ * - glassShadow：Regular 投影（浅/深自适应，随主题）；
+ * - drawEdgeStroke：miuix-material 边缘描边（浅色高光 / 深色细边，forTheme 自动切换）；
+ * - cornerRadius 20dp 圆角裁切，内容 padding 由调用方负责（与原 Card 一致）。
+ * API < 33 时库自动退回普通阴影/描边，不做 RuntimeShader。
+ */
+@Composable
+fun AppCard(
+    modifier: Modifier = Modifier,
+    cornerRadius: androidx.compose.ui.unit.Dp = 20.dp,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val shape = RoundedCornerShape(cornerRadius)
+    top.yukonga.miuix.kmp.basic.Card(
+        modifier = modifier
+            .glassShadow(shape = GlassShape(cornerRadius), shadow = GlassShadows.Regular)
+            .drawWithContent {
+                drawContent()
+                drawEdgeStroke(shape = shape, stroke = GlassEdgeStrokes.forTheme(dark), alpha = 1f)
+            },
+        cornerRadius = cornerRadius,
+        colors = top.yukonga.miuix.kmp.basic.CardDefaults.defaultColors(),
+        content = content,
+    )
+}
+
 
 @Composable
 fun StatusGate(content: @Composable (refresh: () -> Unit) -> Unit) {
@@ -325,9 +386,8 @@ fun StatusGate(content: @Composable (refresh: () -> Unit) -> Unit) {
 @Composable
 private fun GateCard(title: String, summary: String) {
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Card(
+        AppCard(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
         ) {
             Column(Modifier.padding(16.dp)) {
                 Text(title, style = MiuixTheme.textStyles.title2)
@@ -396,9 +456,8 @@ fun HomePage() {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         // left card: daemon running + today's progress + next check-in
-                        Card(
+                        AppCard(
                             modifier = Modifier.weight(1f).fillMaxHeight(),
-                            colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -443,9 +502,8 @@ fun HomePage() {
                             }
                         }
                         // right card: accounts summary + credits total
-                        Card(
+                        AppCard(
                             modifier = Modifier.weight(1f).fillMaxHeight(),
-                            colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("账号", style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
@@ -485,9 +543,8 @@ fun HomePage() {
                     }
                     Spacer(Modifier.height(8.dp))
                     // 立即签到块：包进卡片（纯黑底上所有元素都要有可见背景）
-                    Card(
+                    AppCard(
                         modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                     ) {
                         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                             if (msg.isNotEmpty()) {
@@ -515,9 +572,8 @@ fun HomePage() {
                         }
                     }
                 } else {
-                    Card(
+                    AppCard(
                         modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                     ) {
                         Text("加载中…", style = MiuixTheme.textStyles.body2, modifier = Modifier.padding(16.dp))
                     }
@@ -532,9 +588,8 @@ fun HomePage() {
                     text = "近期积分变动",
                     modifier = Modifier.padding(start = 16.dp),
                 )
-                Card(
+                AppCard(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                 ) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         // header row: 今日合计 +N on the right
@@ -611,9 +666,8 @@ fun HomePage() {
                         text = "实时积分",
                         modifier = Modifier.padding(start = 16.dp),
                     )
-                    Card(
+                    AppCard(
                         modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                     ) {
                         Column(Modifier.padding(16.dp)) {
                             Text("%.2f".format(snap.total), style = MiuixTheme.textStyles.title1, fontSize = 40.sp, fontWeight = FontWeight.Bold)
@@ -628,9 +682,8 @@ fun HomePage() {
                     Spacer(Modifier.height(4.dp))
                     if (snap.rows.isEmpty()) {
                         Spacer(Modifier.height(12.dp))
-                        Card(
+                        AppCard(
                             modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                         ) {
                             Text(
                                 "暂无账号，请到「登录」页添加",
@@ -645,9 +698,8 @@ fun HomePage() {
                             text = "${Apps.displayName(r.app)} · ${r.name.ifEmpty { r.userId }}",
                             modifier = Modifier.padding(start = 16.dp),
                         )
-                        Card(
+                        AppCard(
                             modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                         ) {
                             Column(Modifier.padding(16.dp)) {
                                 if (!r.ok) {
@@ -691,10 +743,13 @@ fun HomePage() {
                                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                                         Column {
                                                             Text("${p.kind} · ${p.source}", style = MiuixTheme.textStyles.body2)
+                                                            // v0.5.46: 到期时间来自 paid/free 回查；7 天内到期（含体验版按月）标「即将到期」
+                                                            val expiry = p.expireText
+                                                                ?: if (p.expireTime == null) "到期未知" else "到期 ${fmtExpire(p.expireTime)}"
                                                             Text(
-                                                                "到期 " + (p.expireText ?: fmtExpire(p.expireTime)),
+                                                                expiry + if (p.expireSoon) " · 即将到期" else "",
                                                                 style = MiuixTheme.textStyles.footnote2,
-                                                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                                                color = if (p.expireSoon) MiuixTheme.colorScheme.error else MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                                             )
                                                         }
                                                         Text(
@@ -727,7 +782,7 @@ fun HomePage() {
 // ── 账号 ─────────────────────────────────────────────────────────────────────
 
 @Composable
-fun AccountsPage() {
+fun AccountsPage(showAddSheet: Boolean, onShowAddSheetChange: (Boolean) -> Unit) {
     StatusGate { _ ->
         val scope = rememberCoroutineScope()
         var accounts by remember { mutableStateOf(DataCache.accounts) }
@@ -739,7 +794,6 @@ fun AccountsPage() {
         var wbState by remember { mutableStateOf<String?>(null) }
         var wbUrl by remember { mutableStateOf<String?>(null) }
         var wbPollJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-        var showAddSheet by remember { mutableStateOf(false) }
         // 浏览器授权（Trae）：应用自己监听 127.0.0.1:17388 接回调
         var catcher by remember { mutableStateOf<TraeLoginCatcher?>(null) }
         androidx.compose.runtime.DisposableEffect(Unit) {
@@ -858,49 +912,48 @@ fun AccountsPage() {
         }
 
         // 浏览器授权进行中：Trae 等本机 17388 回调；WorkBuddy 轮询 wb-poll。
-        if (activeFlow != null) {
-            val isTrae = activeFlow == "trae"
-            WindowDialog(
-                show = true,
-                title = if (isTrae) "浏览器授权" else "WorkBuddy 浏览器登录",
-                onDismissRequest = { if (isTrae) catcher?.stop(); catcher = null; closeFlow() },
-            ) {
-                Column(Modifier.fillMaxWidth()) {
-                    Text(
-                        if (isTrae) {
-                            "已在浏览器打开 Trae 授权页。登录完成后浏览器会跳回本机，这里随即显示结果。"
-                        } else {
-                            "已在浏览器打开 WorkBuddy 登录页。完成授权后这里会自动显示结果。"
-                        },
-                        style = MiuixTheme.textStyles.body2,
-                        color = MiuixTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(bottom = 8.dp),
-                    )
-                    Text(
-                        if (isTrae) {
-                            "浏览器没自动打开的话，点下面按钮重试；授权页里若提示跳转失败，属正常，回到这里等结果即可。"
-                        } else {
-                            "浏览器没自动打开的话，点下面按钮重试；等待超过 5 分钟会自动结束，重新点登录即可。"
-                        },
-                        style = MiuixTheme.textStyles.footnote2,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(bottom = 12.dp),
-                    )
-                    TextButton(
-                        text = "重新打开浏览器",
-                        onClick = { (if (isTrae) traeUrl else wbUrl)?.let { openUrlInBrowser(it) } },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    TextButton(
-                        text = "取消",
-                        onClick = { if (isTrae) catcher?.stop(); catcher = null; closeFlow() },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+        // v0.5.46: GlassDialog 常驻组合（show 切换），保留退出动画；lastFlow 记住标题/文案，
+        // 关闭瞬间不闪文案。不再 if+return 替换整页：底下的账号列表仍可见。
+        var lastFlow by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(activeFlow) { if (activeFlow != null) lastFlow = activeFlow }
+        val dialogFlow = activeFlow ?: lastFlow
+        val isTraeDialog = dialogFlow == "trae"
+        GlassDialog(
+            show = activeFlow != null,
+            title = if (isTraeDialog || dialogFlow == null) "浏览器授权" else "WorkBuddy 浏览器登录",
+            onDismissRequest = { if (isTraeDialog) catcher?.stop(); catcher = null; closeFlow() },
+            backdrop = LocalAppBackdrop.current,
+        ) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    if (isTraeDialog) {
+                        "已在浏览器打开 Trae 授权页。登录完成后浏览器会跳回本机，这里随即显示结果。"
+                    } else {
+                        "已在浏览器打开 WorkBuddy 登录页。完成授权后这里会自动显示结果。"
+                    },
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Text(
+                    if (isTraeDialog) {
+                        "浏览器没自动打开的话，点下面按钮重试；授权页里若提示跳转失败，属正常，回到这里等结果即可。"
+                    } else {
+                        "浏览器没自动打开的话，点下面按钮重试；等待超过 5 分钟会自动结束，重新点登录即可。"
+                    },
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                GlassDialogButton(
+                    onClick = { (if (isTraeDialog) traeUrl else wbUrl)?.let { openUrlInBrowser(it) } },
+                    modifier = Modifier.fillMaxWidth(),
+                    role = GlassDialogButtonRole.Primary,
+                ) { Text("重新打开浏览器") }
+                GlassDialogButton(
+                    onClick = { if (isTraeDialog) catcher?.stop(); catcher = null; closeFlow() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("取消") }
             }
-            return@StatusGate
         }
-
 
         Box(Modifier.fillMaxSize()) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
@@ -915,9 +968,8 @@ fun AccountsPage() {
                         enter = fadeIn(tween(200)) + expandVertically(tween(240)),
                         exit = fadeOut(tween(140)) + shrinkVertically(tween(200)),
                     ) {
-                        Card(
+                        AppCard(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                            colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                         ) {
                             Column(Modifier.padding(16.dp)) {
                                 Text(result, style = MiuixTheme.textStyles.body2)
@@ -928,10 +980,9 @@ fun AccountsPage() {
                     }
                 }
                 items(accounts, key = { it.app + it.userId }) { a ->
-                    Card(
+                    AppCard(
                         // animateItem：新增/删除账号、筛选切换时卡片平滑推移而不是瞬移
                         modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).animateItem(),
-                        colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                     ) {
                         Column(Modifier.padding(start = 16.dp, bottom = 12.dp, top = 16.dp, end = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1014,9 +1065,8 @@ fun AccountsPage() {
                     }
                 }
                 if (accounts.isEmpty()) item {
-                    Card(
+                    AppCard(
                         modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                     ) {
                         Text(
                             "暂无账号，点右下角 + 添加",
@@ -1028,63 +1078,55 @@ fun AccountsPage() {
                 }
             }
 
-            // add-account FAB, bottom-right. Anchored to the MEASURED bar footprint
-            // (pill height + nav inset) + 12dp gap, right edge aligned with the pill's
-            // 28dp side padding — a fixed dp overlapped the bar on 3-button-nav devices.
-            FloatingActionButton(
-                onClick = { showAddSheet = true },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 28.dp, bottom = LocalBottomBarSpace.current + 12.dp),
-            ) {
-                FabIcon(MiuixIcons.Symbol.Add, "添加账号")
-            }
-
-            // account-type picker sheet (window-level: OverlayBottomSheet crashed
-            // with "No NavigationEventDispatcher" outside a miuix Scaffold host)
-            WindowBottomSheet(
+            // v0.5.46: 玻璃底部面板。GlassBottomSheet 需要 backdrop 才做背景采样/折射
+            // （原 WindowBottomSheet 是 window 级纯色面板）；行本身也用 GlassCard(onClick)。
+            GlassBottomSheet(
                 show = showAddSheet,
                 title = "添加账号",
-                onDismissRequest = { showAddSheet = false },
-            ) {
-                Column(Modifier.padding(horizontal = 8.dp).padding(bottom = 12.dp)) {
-                    // compact platform rows: name only, whole row tappable,
-                    // light background hints the row is selectable
-                    val rowBg = MiuixTheme.colorScheme.surfaceContainer
+                onDismissRequest = { onShowAddSheetChange(false) },
+                backdrop = LocalAppBackdrop.current,
+            ) { innerPadding ->
+                Column(
+                    Modifier
+                        .padding(innerPadding)
+                        .padding(horizontal = 8.dp)
+                        .padding(bottom = 12.dp),
+                ) {
                     // v0.5.45: 登录入口只剩「点一下 → 打开系统浏览器」；应用内 WebView、
                     // 粘贴 JWT、本机导入/自检都从 App 移除（CLI 子命令仍留给命令行用）。
                     listOf(
                         Triple("Trae", "用浏览器登录（授权完成后自动返回）") { startBrowserFlow() },
                         Triple("WorkBuddy", "用浏览器登录（授权完成后自动返回）") { startWbBrowserFlow() },
                     ).forEach { (label, hint, action) ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 4.dp)
-                                .clip(CircleShape)
-                                .background(rowBg)
-                                .clickable {
-                                    showAddSheet = false
-                                    action()
-                                }
-                                .padding(horizontal = 20.dp, vertical = 16.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                        GlassCard(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                            insideMargin = PaddingValues(0.dp),
+                            onClick = {
+                                onShowAddSheetChange(false)
+                                action()
+                            },
                         ) {
-                            Column {
-                                Text(label, style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
-                                Text(
-                                    hint,
-                                    style = MiuixTheme.textStyles.footnote2,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column {
+                                    Text(label, style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        hint,
+                                        style = MiuixTheme.textStyles.footnote2,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                }
+                                Text("添加 ›", style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                             }
-                            Text("添加 ›", style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                         }
                     }
                 }
             }
         }
+
 
 
     }
@@ -1136,7 +1178,7 @@ private fun formatLogLine(raw: String): String {
 }
 
 @Composable
-fun LogPage() {
+fun LogPage(refreshTick: Int = 0) {
     StatusGate { _ ->
         val scope = rememberCoroutineScope()
         var lines by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -1146,10 +1188,12 @@ fun LogPage() {
         LaunchedEffect(Unit) {
             withContext(Dispatchers.IO) { lines = RootCtl.log(300) }
         }
+        // v0.5.46: 根级 Glass FAB 点刷新只递增 tick
+        LaunchedEffect(refreshTick) { if (refreshTick > 0) { withContext(Dispatchers.IO) { lines = RootCtl.log(300) } } }
         Box(Modifier.fillMaxSize()) {
             // 日志整块包进一张卡片：纯黑底上日志区要有可见背景（与其余页面卡片一致）。
             // 外层留出顶栏/底栏安全区，卡片填满剩余内容区，列表在卡片内滚动。
-            Card(
+            AppCard(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(
@@ -1205,56 +1249,45 @@ fun LogPage() {
                 }
             }
 
-            // 清理确认对话框
-            if (showCleanDialog) {
-                WindowDialog(
-                    show = true,
-                    title = "清理日志",
-                    onDismissRequest = { showCleanDialog = false },
-                ) {
-                    Column(Modifier.fillMaxWidth()) {
-                        Text(
-                            "将删除 7 天前的签到日志与事件记录，最近 7 天的日志保留。此操作不可撤销。",
-                            style = MiuixTheme.textStyles.body2,
-                            color = MiuixTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(bottom = 12.dp),
-                        )
-                        TextButton(
-                            text = "确认清理",
-                            onClick = {
-                                showCleanDialog = false
-                                cleaning = true
-                                scope.launch {
-                                    val r = withContext(Dispatchers.IO) { RootCtl.cleanLogs(7) }
-                                    cleaning = false
-                                    cleanResult = if (r != null) {
-                                        "✅ 已清理：删除 ${r.first} 个过期日志文件，保留 ${r.second} 行近期日志"
-                                    } else {
-                                        "❌ 清理失败，请重试"
-                                    }
-                                    withContext(Dispatchers.IO) { lines = RootCtl.log(300) }
+            // 清理确认对话框（v0.5.46: 常驻 GlassDialog，show 切换保留退场动画）
+            GlassDialog(
+                show = showCleanDialog,
+                title = "清理日志",
+                onDismissRequest = { showCleanDialog = false },
+                backdrop = LocalAppBackdrop.current,
+            ) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "将删除 7 天前的签到日志与事件记录，最近 7 天的日志保留。此操作不可撤销。",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                    GlassDialogButton(
+                        onClick = {
+                            showCleanDialog = false
+                            cleaning = true
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { RootCtl.cleanLogs(7) }
+                                cleaning = false
+                                cleanResult = if (r != null) {
+                                    "✅ 已清理：删除 ${r.first} 个过期日志文件，保留 ${r.second} 行近期日志"
+                                } else {
+                                    "❌ 清理失败，请重试"
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        TextButton(
-                            text = "取消",
-                            onClick = { showCleanDialog = false },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
+                                withContext(Dispatchers.IO) { lines = RootCtl.log(300) }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        role = GlassDialogButtonRole.Primary,
+                    ) { Text("确认清理") }
+                    GlassDialogButton(
+                        onClick = { showCleanDialog = false },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("取消") }
                 }
             }
 
-            // refresh FAB — same measured anchor as the accounts add button
-            FloatingActionButton(
-                onClick = { scope.launch { withContext(Dispatchers.IO) { lines = RootCtl.log(300) } } },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 28.dp, bottom = LocalBottomBarSpace.current + 12.dp),
-            ) {
-                FabIcon(MiuixIcons.Symbol.Refresh, "刷新日志")
-            }
         }
     }
 }
@@ -1287,9 +1320,8 @@ fun SettingsPage(onOpenAbout: () -> Unit = {}) {
                     text = "签到调度",
                     modifier = Modifier.padding(start = 16.dp),
                 )
-                Card(
+                AppCard(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                    colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                 ) {
                     Column {
                         // compact display rows; tapping opens a WindowDialog with pickers
@@ -1310,32 +1342,31 @@ fun SettingsPage(onOpenAbout: () -> Unit = {}) {
                             onCheckedChange = { jitter = it },
                         )
                         BasicRow("账号间隔（秒）", "同应用多账号串行等待")
-                        TextField(value = gap, onValueChange = { gap = it.filter { c -> c.isDigit() } }, label = "秒", modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp))
+                        GlassTextField(value = gap, onValueChange = { gap = it.filter { c -> c.isDigit() } }, label = "秒", modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp))
                     }
                 }
                 SmallTitle(
                     text = "平台指纹",
                     modifier = Modifier.padding(start = 16.dp),
                 )
-                Card(
+                AppCard(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                    colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                 ) {
                     Column {
                         val flavorItems = listOf("windows", "android")
                         val flavorIdx = flavorItems.indexOf(flavor).coerceAtLeast(0)
-                        WindowDropdownPreference(
+                        GlassDropdownPreference(
                             items = flavorItems,
                             selectedIndex = flavorIdx,
                             title = "指纹模式",
                             summary = "windows = 与桌面版请求头完全一致（默认，新 JWT 校验设备指纹时最稳）；android = 实验逃生通道",
                             onSelectedIndexChange = { flavor = flavorItems[it] },
+                            backdrop = LocalAppBackdrop.current,
                         )
                     }
                 }
-                Card(
+                AppCard(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                 ) {
                     Column(Modifier.padding(horizontal = 4.dp, vertical = 12.dp)) {
                         Button(
@@ -1380,9 +1411,8 @@ fun SettingsPage(onOpenAbout: () -> Unit = {}) {
                     text = "其他",
                     modifier = Modifier.padding(start = 16.dp),
                 )
-                Card(
+                AppCard(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.defaultColors(LocalCardColor.current ?: MiuixTheme.colorScheme.surfaceContainer),
                 ) {
                     ArrowPreference(
                         title = "关于 TraeClock",
@@ -1457,10 +1487,11 @@ private fun TimePickerDialog(
 ) {
     var h by remember(show) { mutableIntStateOf(hour) }
     var m by remember(show) { mutableIntStateOf(minute) }
-    top.yukonga.miuix.kmp.window.WindowDialog(
+    GlassDialog(
         show = show,
         title = title,
         onDismissRequest = onDismiss,
+        backdrop = LocalAppBackdrop.current,
     ) {
         Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
             Row(
@@ -1487,11 +1518,11 @@ private fun TimePickerDialog(
                 )
             }
             Spacer(Modifier.height(8.dp))
-            TextButton(
-                text = "确定",
+            GlassDialogButton(
                 onClick = { onConfirm(h, m) },
                 modifier = Modifier.fillMaxWidth(),
-            )
+                role = GlassDialogButtonRole.Primary,
+            ) { Text("确定") }
         }
     }
 }

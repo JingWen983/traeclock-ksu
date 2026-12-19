@@ -18,7 +18,7 @@
 
 | 部分 | 目录 | 说明 |
 |---|---|---|
-| 协议库 | `daemon/crates/tc-core` | 双应用签到/防风控/OAuth 纯 Rust 移植，88 个单元测试 |
+| 协议库 | `daemon/crates/tc-core` | 双应用签到/防风控/OAuth 纯 Rust 移植，94 个单元测试 |
 | 守护进程 | `daemon/crates/tc-ctl` | `traeclockd`（调度守护）+ `traeclockctl`（管理 CLI） |
 | 模块 | `module/` | KernelSU 模块模板（module.prop / service.sh / customize.sh） |
 | 管理器 App | `app/` | Kotlin + Compose，root 通道调用 `traeclockctl` |
@@ -30,6 +30,8 @@
 - **WorkBuddy / CodeBuddy**（codebuddy.cn）：双域名探测、已签容错、401 刷新一次重试、上游失败详情（error/error_description）透传、奖励宽容解析 + 余额差值兜底、机器/会话双指纹、扫码 OAuth（copilot.tencent.com state 流）
 - **豆包**：桌面端 cookie 解密功能**不可移植**，未包含。
 
+> **v0.5.46**：**WB 积分到期读取修正** ＋ **界面能换的全部换成 miuix-material / miuix-glass 玻璃质感**。① 积分到期：`get-user-resource-summary` 的 `Packages[]` 只有额度没有到期字段（之前解析不到就落成 2100-01-01「长期有效」，到期读数不对、额度数字是对的）；现在按 `PackageCode` 回查 `get-user-resource-paid-packages` / `get-user-resource-free-packages` 拿真实到期（`DeductionEndTime` 等 12 个别名；毫秒/秒时间戳、`yyyy-MM-dd HH:mm:ss`、纯日期按 UTC+8 当天 23:59:59，不再按 UTC 0 点）；「体验版」免费额度改为显示次月 1 日 00:00（UTC+8）重置；paid/free 结果优先、summary 同 code 不再重复；包按到期升序（无到期排最后），7 天内到期在明细里标红「即将到期」，无到期显示「到期未知」。余额取值逻辑完全不动（`TotalCredits` 优先，Σ 包兜底）。② 样式：21 张卡片全部换成 `AppCard`（`Card` + `glassShadow` + `drawEdgeStroke`，深浅自适应投影/描边），登录授权 / 清理确认 / 致谢 / 时间选择改为常驻 `GlassDialog`（保留退场动画）+ `GlassDialogButton`，添加账号面板改 `GlassBottomSheet` + `GlassCard` 行，指纹模式改 `GlassDropdownPreference`、账号间隔改 `GlassTextField`，两个 FAB 收拢成根级 `GlassFloatingActionButton`（按页面切换「添加账号 / 刷新日志」），弹窗/面板/下拉/FAB 共用根层 `LocalAppBackdrop`；应用内 WebView/WindowDialog/WindowBottomSheet/TextField/旧 FloatingActionButton 引用清零。测试 88 → 94。
+>
 > **v0.5.45**：**登录只剩一件事：点一下 → 系统浏览器**（应用内 WebView、粘贴 JWT、本机导入、导入自检全部从 App 移除）＋ **定时任务三处修复** ＋ 同步上游 **v3.9.12**。① 添加账号面板只有两行：**Trae · 用浏览器登录**（本机 17388 接回调）与 **WorkBuddy · 用浏览器登录**（`wb-start` → 系统浏览器 → 每 3 秒 `wb-poll`，5 分钟超时）；打开走 `createChooser`，不会被 Trae 客户端的 App Link 抢走授权页；对话框可「重新打开浏览器 / 取消」，取消或离开页面会停监听与轮询。移除约 750 行（`EmbeddedLoginWebview`/`LoginWebviewContent`、JWT 对话框、清 Cookie 开关、废弃的 RootCtl 包装）；`trae-add-jwt` / `trae-import-local` / `trae-import-probe` 的 daemon 子命令保留给命令行。② 调度判定收敛到 `tc-core::schedule::next_due`，daemon 与 `traeclockctl status` 共用：修掉「全部账号冷却 / 没启用账号 / 8 次机会用完」后每 60 秒空转刷日志；随机窗口模式失败重试改为固定 30 分钟（上游 3.9.12），冷却中的账号等到解冻再试；状态页倒计时不再漂移（旧代码把「明天 pick 早于现在钟点」算成整 24h、窗口内未到 pick 报 0、窗口后未跑报「明天」而 daemon 实际立即补签）；DST 用 `.earliest()` 兜底。③ `PlanLimit` 冷却取 `min(12h, 下一个北京 04:00)`（上游 3.9.12），深夜命中不再白锁到次日上午；`done` 事件补上 `skipped`（冷却跳过数）。测试 79 → 88。
 >
 > **v0.5.44**：**导入自检**（把「导不进去」变成可解释的结论）。新增 `trae-import-probe`：①逐个应用目录报 `exists / 读到的文件数 / 字节数 / JWT 命中数 / 首个错误`（读不动时是哪个文件、什么错误）；②遍历 `/proc` 列出进程的 `pid / cmdline / matched / mem(open 结果) / maps 区域数 / 可读字节`，其中 `mem` 是 `ok` 或 `PermissionDenied`/`NotFound` —— **`matched=true` 但 `mem` 不是 ok，就说明是 SELinux/权限挡在 `open` 上**，不是「客户端没登录」；③带 `selinux_enforce` 与 `uid`。`--all` 列出所有进程。账号页新增「Trae · 导入自检」直接把这个结论显示出来（不返回 token）。
@@ -64,7 +66,7 @@
 >
 > **v0.5.28**：Qoder 签到由官方取消（2026-11-19 起体验版不再签发送积分），该产品线已整体移除；同时移植上游 3.9.9 的 Trae「JWT 损坏归永久失败」与 WB `expiresIn` 宽容解析，并给账号加了「解除冷却」（此前永久冷却无任何解除入口）。
 >
-> **上游同步**：后端（签到 / 积分 / 凭证 / 风控）逻辑对齐 `smart-open/TraeWorkAssistant` **v3.9.12**（2026-12-16）。已移植的相关上游修复：#76 设备绑定上限转译、#110 设备当日已签、#114 claim 最小头家族、#118 刷新失败详情透传、#128 服务端拒绝认证（AuthRejected）、#132 campaigns 空表最小头复取、#140 Qoder 直连 SSO 登录页、#141 空表盲发试领兜底、#143 Qoder 续期兼容 `device_token`/`expires_at`、**3.9.12 `PlanLimit` 冷却 `min(12h, 次日北京 04:00)`**、**3.9.12 随机模式整轮失败固定 30 分钟再试**（限流/频率类只给短冷却、不判当日终态）。看过但**不移植**：3.9.10 账号级每日随机时刻 / 启动补签按今日状态过滤 / 定时签到开关（桌面多账号逐账号调度模型；本端是一轮跑一个 app 的全部账号 + 账号间隔 + 日级 jitter，已有 enable 开关）、3.9.12 Trae 签到后积分快照回写（本端无积分池快照，积分实时查询）、3.9.12 WorkBuddy 凭证刷新自愈（桌面 auth 文件，Android 无此物），以及桌面端专有链路（vault/DPAPI、跨进程轮次锁、LLM 网关指纹清洗、通知渠道等）。
+> **上游同步**：后端（签到 / 积分 / 凭证 / 风控）逻辑对齐 `smart-open/TraeWorkAssistant` **v3.9.12**（2026-12-16）。已移植的相关上游修复：#76 设备绑定上限转译、#110 设备当日已签、#114 claim 最小头家族、#118 刷新失败详情透传、#128 服务端拒绝认证（AuthRejected）、#132 campaigns 空表最小头复取、#140 Qoder 直连 SSO 登录页、#141 空表盲发试领兜底、#143 Qoder 续期兼容 `device_token`/`expires_at`、**3.9.12 `PlanLimit` 冷却 `min(12h, 次日北京 04:00)`**、**3.9.12 随机模式整轮失败固定 30 分钟再试**（限流/频率类只给短冷却、不判当日终态）、**上游 main 的 WB 积分到期回查**（summary `Packages[]` 无到期 → `PackageCode` 查 paid/free packages；到期列宽容解析、余额口径不动；体验版免费额度按次月 1 日 UTC+8）。看过但**不移植**：3.9.10 账号级每日随机时刻 / 启动补签按今日状态过滤 / 定时签到开关（桌面多账号逐账号调度模型；本端是一轮跑一个 app 的全部账号 + 账号间隔 + 日级 jitter，已有 enable 开关）、3.9.12 Trae 签到后积分快照回写（本端无积分池快照，积分实时查询）、3.9.12 WorkBuddy 凭证刷新自愈（桌面 auth 文件，Android 无此物），以及桌面端专有链路（vault/DPAPI、跨进程轮次锁、LLM 网关指纹清洗、通知渠道等）。
 
 ## 低功耗设计
 

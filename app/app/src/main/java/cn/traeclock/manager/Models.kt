@@ -147,6 +147,8 @@ data class CreditPack(
     val total: Double?,
     val expireTime: Long?,
     val expireText: String?,
+    /** v0.5.46: 7 天内到期（体验版按月 1 日到期、即将到期的包）→ 详情行标「即将到期」。 */
+    val expireSoon: Boolean = false,
 )
 
 data class CreditsSnapshot(
@@ -168,6 +170,7 @@ fun parseCredits(o: com.google.gson.JsonObject): CreditsSnapshot {
                 total = pk.get("total")?.takeIf { !it.isJsonNull }?.asDouble,
                 expireTime = pk.get("expire_time")?.takeIf { !it.isJsonNull }?.asLong,
                 expireText = pk.get("expire_text")?.takeIf { !it.isJsonNull }?.asString,
+                expireSoon = pk.get("expire_soon")?.takeIf { !it.isJsonNull }?.asBoolean ?: false,
             )
         } ?: emptyList()
         rows.add(

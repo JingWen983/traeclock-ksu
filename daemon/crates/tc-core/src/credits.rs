@@ -259,72 +259,29 @@ pub fn wb_credits(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> Credit
     let balance = num_of(dig(&b, &["TotalCredits"]))
         .or_else(|| num_of(dig(&b, &["RemainingCapacity", "Remaining", "remaining", "TotalRemaining", "Balance", "balance"])))
         .or_else(|| sum_cycle_remain(&b));
-    // packages: prefer data.Packages[] when present (2026-10-24 live shape:
-    // data.Packages[] + data.CreditGroups[] are two projections of the SAME
-    // credits — walking both doubles the list). Leaf-dict walk stays as the
-    // fallback for older response shapes without data.Packages.
-    let mut packs: Vec<Value> = Vec::new();
-    let packages_arr = crate::envelope::path(&b, &["data", "Packages"]).and_then(|v| v.as_array()).cloned();
-    if let Some(arr) = packages_arr {
-        for item in &arr {
-            let total = num_of(dig(item, &["CycleCapacitySizePrecise", "CycleCapacitySize", "TotalCapacity", "CapacitySize", "CycleTotalCapacity"]));
-            let remaining = num_of(dig(item, &["CycleRemainCapacity", "CycleCapacityRemain", "RemainingCapacity", "Remaining", "LeftCapacity"])).or_else(|| {
-                let used = num_of(dig(item, &["CycleUsedCapacity", "UsedCapacity", "used"]));
-                let t = num_of(dig(item, &["CycleCapacitySizePrecise", "CycleTotalCapacity", "CycleCapacitySize", "CapacitySize"]));
-                match (used, t) {
-                    (Some(u), Some(t)) => Some((t - u).max(0.0)),
-                    _ => None,
+    // v0.5.46: summary data.Packages[] carries NO expiry fields (upstream 2026-09 live
+    // note) — expiry only comes from paid/free-packages lookups keyed by PackageCodes.
+    // Balance stays exactly as before (TotalCredits wins; this only fixes the packs/到期).
+    let summary_packs = wb_packages_from(&b);
+    let codes = wb_package_codes_from(&b);
+    let mut enriched: Vec<Value> = Vec::new();
+    if !codes.is_empty() {
+        let req = build_paid_free_body(&codes);
+        for suffix in [
+            "get-user-resource-paid-packages",
+            "get-user-resource-free-packages",
+        ] {
+            let u = format!("{base}/billing/meter/{suffix}");
+            let (st, b2, _raw2) = http::post_json(agent, &u, &headers, &req);
+            if st == 200 {
+                if let Some(body2) = b2 {
+                    enriched.extend(wb_packages_from(&body2));
                 }
-            });
-            let pname = dig(item, &["PackageName", "packageCode", "PackageCode", "name"])
-                .and_then(|v| match v { Value::String(s) => Some(s.clone()), _ => None })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "积分包".into());
-            packs.push(json!({
-                "kind": "通用",
-                "source": pname,
-                "remaining": remaining.unwrap_or(0.0),
-                "total": total.unwrap_or(0.0),
-                "expire_time": NEVER_EXPIRE_TS,
-            }));
-        }
-    } else {
-        let mut dicts = Vec::new();
-        walk_capable_dicts(&b, 0, &mut dicts);
-        let leaf_dicts: Vec<&Value> = dicts
-            .iter()
-            .copied()
-            .filter(|d| !dicts.iter().any(|other| *other != *d && contains_subtree(d, other)))
-            .collect();
-        for item in leaf_dicts {
-            let total = num_of(dig(item, &["CycleCapacitySizePrecise", "CycleCapacitySize", "total", "Total", "TotalCapacity", "CapacitySize"]));
-            let remaining = num_of(dig(item, &["CycleRemainCapacity", "CycleCapacityRemain", "CycleCapacityRemainPrecise", "RemainingCapacity", "Remaining", "LeftCapacity", "remaining"])).or_else(|| {
-                // total − used fallback (upstream remaining_of semantics)
-                let used = num_of(dig(item, &["UsedCapacity", "used", "Used"]));
-                let t = num_of(dig(item, &["CycleCapacitySizePrecise", "CycleTotalCapacity", "CycleCapacitySize", "CapacitySize", "total"]));
-                match (used, t) {
-                    (Some(u), Some(t)) => Some((t - u).max(0.0)),
-                    _ => None,
-                }
-            });
-            if remaining.is_none() && total.is_none() {
-                continue;
             }
-            let pname = dig(item, &["PackageName", "packageName", "Name", "name", "description"])
-                .and_then(|v| match v { Value::String(s) => Some(s.clone()), _ => None })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "积分包".into());
-            let expire_raw = dig(item, &["DeductionEndTime", "deductionEndTime", "PackageEndTime", "EndTime", "endTime", "expireTime", "expireAt"]);
-            let expire_ts = to_ts(expire_raw).unwrap_or(NEVER_EXPIRE_TS);
-            packs.push(json!({
-                "kind": "通用",
-                "source": pname,
-                "remaining": remaining.unwrap_or(0.0),
-                "total": total.unwrap_or(0.0),
-                "expire_time": expire_ts,
-            }));
         }
     }
+    let mut packs = wb_merge_packs(enriched, summary_packs);
+    finalize_wb_packs(&mut packs, chrono::Utc::now().timestamp());
     row.ok = balance.is_some() || !packs.is_empty();
     row.message = if row.ok { String::new() } else { "响应结构未识别".into() };
     // Upstream semantics restored: a top-level total wins when present;
@@ -333,10 +290,12 @@ pub fn wb_credits(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> Credit
     // rate-limit field — trust packs only when no top-level total parsed).
     let pack_sum: f64 = packs.iter().filter_map(|p| p.get("remaining").and_then(|v| v.as_f64())).sum();
     row.balance = Some(balance.unwrap_or(pack_sum)).map(r2);
+    // Null expiry = unknown (never fake NEVER_EXPIRE_TS = 2100-01-01).
     row.earliest_expire = packs.iter().filter_map(|p| p.get("expire_time").and_then(|v| v.as_i64())).min();
     row.packs = packs;
     row
 }
+
 
 fn sum_cycle_remain(body: &Value) -> Option<f64> {
     let mut dicts = Vec::new();
@@ -412,21 +371,284 @@ fn num_of(v: Option<&Value>) -> Option<f64> {
     v?.as_f64().or_else(|| v?.as_str()?.trim().parse().ok())
 }
 
-/// WB expire strings → unix seconds (tolerant: ts / yyyy-MM-dd / RFC3339).
+/// WB expire strings → unix seconds (port of upstream wb_credits::to_ts):
+/// numeric or numeric-string ts (ms ≥ 1e12 → /1000, s ≥ 1e9); ISO/RFC3339;
+/// tolerant date-time forms assumed UTC+8; bare date = that day 23:59:59.
 fn to_ts(v: Option<&Value>) -> Option<i64> {
     let v = v?;
-    if let Some(n) = v.as_i64() {
-        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    if v.is_null() || v.is_boolean() {
+        return None;
+    }
+    if let Some(n) = num_of(Some(v)) {
+        if n >= 1e12 {
+            return Some((n / 1000.0) as i64);
+        }
+        if n >= 1e9 {
+            return Some(n as i64);
+        }
+        return None;
     }
     let s = v.as_str()?.trim();
-    if let Ok(n) = s.parse::<i64>() {
-        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    if s.is_empty() {
+        return None;
     }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Some(d.and_hms_opt(0, 0, 0)?.and_utc().timestamp());
+    let s = s.replace('Z', "+00:00").replace('/', "-");
+    let s = if s.len() == 10 && s.matches('-').count() == 2 {
+        format!("{s} 23:59:59")
+    } else {
+        s
+    };
+    use chrono::TimeZone;
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(&s) {
+        return Some(d.timestamp());
     }
-    chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp())
+    let cn = chrono::FixedOffset::east_opt(8 * 3600)?;
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(d) = chrono::NaiveDateTime::parse_from_str(&s, fmt) {
+            return cn.from_local_datetime(&d).single().map(|dt| dt.timestamp());
+        }
+    }
+    None
 }
+
+// ── WB packages / expiry (upstream wb_credits.rs, issue #179/#260 semantics) ──
+
+fn wb_package_code_of(item: &Value) -> Option<String> {
+    let v = dig(item, &["PackageCode", "packageCode"])?;
+    let s = match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    (!s.is_empty()).then_some(s)
+}
+
+fn wb_is_category_summary_row(item: &Value) -> bool {
+    const NAMES: [&str; 4] = ["平台奖励积分", "套餐基础积分", "套餐赠送积分", "购买积分"];
+    const NAME_KEYS: [&str; 6] = ["PackageName", "packageName", "Name", "name", "ProductCode", "description"];
+    let hit = NAME_KEYS.iter().find_map(|k| item.get(*k)).or_else(|| dig(item, &NAME_KEYS));
+    hit.and_then(Value::as_str).map_or(false, |n| NAMES.contains(&n))
+}
+
+/// 无 code 且子树里含带 code 的明细包 → 只是聚合父容器（其数值是明细合计）。
+fn wb_is_aggregate_container(item: &Value, coded: &[&Value]) -> bool {
+    fn contains(v: &Value, coded: &[&Value], depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match v {
+            Value::Array(arr) => arr.iter().any(|e| {
+                coded.iter().any(|c| std::ptr::eq(*c, e)) || contains(e, coded, depth + 1)
+            }),
+            Value::Object(m) => m.values().any(|e| contains(e, coded, depth + 1)),
+            _ => false,
+        }
+    }
+    contains(item, coded, 0)
+}
+
+fn wb_total_of(item: &Value) -> Option<f64> {
+    for k in [
+        "CycleTotalCapacity",
+        "CycleCapacitySize",
+        "CapacitySize",
+        "TotalCapacity",
+        "capacity",
+    ] {
+        if let Some(v) = num_of(dig(item, &[k])) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn wb_remaining_of(item: &Value, total: Option<f64>) -> Option<f64> {
+    for k in [
+        "CycleCapacityRemainPrecise",
+        "CycleRemainCapacity",
+        "RemainingCapacity",
+        "remaining",
+        "Remaining",
+        "LeftCapacity",
+    ] {
+        if let Some(v) = num_of(dig(item, &[k])) {
+            return Some(v);
+        }
+    }
+    let used = num_of(dig(item, &["UsedCapacity", "used", "Used"]));
+    match (used, total) {
+        (Some(u), Some(t)) => Some((t - u).max(0.0)),
+        _ => None,
+    }
+}
+
+fn wb_end_raw(item: &Value) -> Option<&Value> {
+    const KEYS: [&str; 12] = [
+        "DeductionEndTime",
+        "deductionEndTime",
+        "PackageEndTime",
+        "packageEndTime",
+        "EndTime",
+        "endTime",
+        "expireTime",
+        "expireAt",
+        "ExpireTime",
+        "expire_time",
+        "expiredAt",
+        "ExpiredTime",
+    ];
+    KEYS.iter().find_map(|k| item.get(*k))
+}
+
+/// 宽容包解析：容量键全树收集（6 种嵌套路径）；带 code 明细存在时只丢「已知分类汇总行」
+/// 与「聚合父容器」，无 code 的真实包照样保留（余额 ≡ 悬停明细合计）。
+fn wb_packages_from(body: &Value) -> Vec<Value> {
+    let mut found = Vec::new();
+    walk_capable_dicts(body, 0, &mut found);
+    let coded: Vec<&Value> = found.iter().copied().filter(|d| wb_package_code_of(d).is_some()).collect();
+    let has_coded = !coded.is_empty();
+    let mut out = Vec::new();
+    for item in found {
+        if has_coded
+            && wb_package_code_of(item).is_none()
+            && (wb_is_category_summary_row(item) || wb_is_aggregate_container(item, &coded))
+        {
+            continue;
+        }
+        let total = wb_total_of(item);
+        let remaining = wb_remaining_of(item, total);
+        if remaining.is_none() && total.is_none() {
+            continue;
+        }
+        let name = dig(item, &["PackageName", "packageName", "Name", "name", "ProductCode", "description"])
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "积分包".into());
+        let code = wb_package_code_of(item);
+        let end_ts = to_ts(wb_end_raw(item));
+        out.push(json!({
+            "kind": "通用",
+            "source": name,
+            "code": code,
+            "remaining": remaining.unwrap_or(0.0),
+            "total": total.unwrap_or(0.0),
+            "expire_time": end_ts,
+        }));
+    }
+    out
+}
+
+/// summary → PackageCode 列表（去重保序）。paid/free 必须带 PackageCodes，空 body 会 400 code=10001。
+fn wb_package_codes_from(body: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    walk_capable_dicts(body, 0, &mut found);
+    let mut codes: Vec<String> = Vec::new();
+    for item in found {
+        if let Some(c) = wb_package_code_of(item) {
+            if !codes.iter().any(|x| *x == c) {
+                codes.push(c);
+            }
+        }
+    }
+    codes
+}
+
+fn build_paid_free_body(codes: &[String]) -> Value {
+    json!({ "PackageCodes": codes, "PageNumber": 1, "PageSize": 100 })
+}
+
+/// paid/free 回查结果优先（有到期信息）；summary 自带的同 code 包被覆盖，未带 code 的保留。
+fn wb_merge_packs(enriched: Vec<Value>, summary: Vec<Value>) -> Vec<Value> {
+    let enriched_codes: Vec<String> = enriched
+        .iter()
+        .filter_map(|p| p.get("code").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .collect();
+    let mut out = enriched;
+    for p in summary {
+        let dup = p
+            .get("code")
+            .and_then(|v| v.as_str())
+            .map(|c| enriched_codes.iter().any(|x| x == c))
+            .unwrap_or(false);
+        if !dup {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// 体验版（免费额度）按月下发：次月 1 日 00:00（UTC+8）失效，不是包本体 ~10 年有效期。
+fn is_monthly_free_quota(name: &str) -> bool {
+    name.contains("体验版")
+}
+
+/// 次月 1 日 00:00（UTC+8）unix 秒；12 月跨年；换算失败回退 now。
+fn next_month_start_ts(now: i64) -> i64 {
+    use chrono::{Datelike, TimeZone};
+    let Some(cn) = chrono::FixedOffset::east_opt(8 * 3600) else {
+        return now;
+    };
+    let Some(dt) = cn.timestamp_opt(now, 0).single() else {
+        return now;
+    };
+    let (year, month) = if dt.month() == 12 {
+        (dt.year() + 1, 1)
+    } else {
+        (dt.year(), dt.month() + 1)
+    };
+    chrono::NaiveDate::from_ymd_opt(year, month, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|n| cn.from_local_datetime(&n).single())
+        .map(|d| d.timestamp())
+        .unwrap_or(now)
+}
+
+fn apply_monthly_quota_expire(packs: &mut [Value], now: i64) {
+    let ts = next_month_start_ts(now);
+    for p in packs.iter_mut() {
+        let hit = p
+            .get("name")
+            .or_else(|| p.get("source"))
+            .and_then(|v| v.as_str())
+            .map(is_monthly_free_quota)
+            .unwrap_or(false);
+        if hit {
+            p["expire_time"] = json!(ts);
+        }
+    }
+}
+
+/// 明细收尾（顺序即语义）：体验版改到期 → 按到期升序（null 最后）→ expire_soon（7 日内）。
+fn finalize_wb_packs(packs: &mut Vec<Value>, now: i64) {
+    apply_monthly_quota_expire(packs, now);
+    packs.sort_by(|a, b| {
+        let ta = a.get("expire_time").and_then(|v| v.as_i64());
+        let tb = b.get("expire_time").and_then(|v| v.as_i64());
+        match (ta, tb) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    });
+    let soon_cut = now + 7 * 86400;
+    for p in packs.iter_mut() {
+        let exp = p.get("expire_time").and_then(|v| v.as_i64());
+        p["expire_soon"] = json!(exp.map(|e| e < soon_cut).unwrap_or(false));
+    }
+}
+
 
 fn short(s: &str) -> String {
     s.chars().take(120).collect()
@@ -631,5 +853,144 @@ mod tests {
         assert_eq!((limit.unwrap() - used).max(0.0), 100.0);
         let product_id = crate::envelope::path(&pack, &["entitlement_base_info", "product_id"]).and_then(|v| v.as_i64());
         assert_eq!(product_id, Some(208));
+    }
+
+    // ── v0.5.46: WB 到期回查（paid/free）、宽容 to_ts、体验版按月到期 ──
+
+    fn ts(s: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp()
+    }
+
+    #[test]
+    fn wb_to_ts_accepts_upstream_shapes() {
+        assert_eq!(to_ts(Some(&json!(1795481521i64))), Some(1795481521));
+        assert_eq!(to_ts(Some(&json!(1_700_000_000_000i64))), Some(1_700_000_000));
+        assert_eq!(to_ts(Some(&json!("1700000000000"))), Some(1_700_000_000));
+        // "yyyy-MM-dd HH:mm:ss" 无时区 → 按 UTC+8
+        assert_eq!(to_ts(Some(&json!("2035-01-23 10:00:00"))), Some(ts("2035-01-23T02:00:00Z")));
+        // 纯日期 → 当天 23:59:59（UTC+8），不是 UTC 0 点
+        assert_eq!(to_ts(Some(&json!("2034-12-09"))), Some(ts("2034-12-09T15:59:59Z")));
+        assert_eq!(to_ts(Some(&json!("2026/11/05"))), Some(ts("2026-11-05T15:59:59Z")));
+        assert_eq!(to_ts(Some(&json!("2026-11-05T00:00:00Z"))), Some(ts("2026-11-05T00:00:00Z")));
+        assert_eq!(to_ts(Some(&json!("2026-11-05 00:00:00.123"))), Some(ts("2026-11-04T16:00:00Z")));
+        // 垃圾 / 过小数字 / 布尔 / null → 未知
+        assert_eq!(to_ts(Some(&json!(true))), None);
+        assert_eq!(to_ts(Some(&json!(null))), None);
+        assert_eq!(to_ts(Some(&json!("not a date"))), None);
+        assert_eq!(to_ts(Some(&json!(12345))), None);
+        assert_eq!(to_ts(None), None);
+    }
+
+    #[test]
+    fn wb_packages_from_drops_category_summary_and_aggregate_rows() {
+        let body = json!({
+            "code": 0,
+            "data": {
+                "TotalCredits": "4339.63",
+                "CreditGroups": [
+                    {"Name": "平台奖励积分", "CycleRemainCapacity": "4077"},
+                    {"Name": "套餐基础积分", "CycleRemainCapacity": "262.63"}
+                ],
+                "Packages": [
+                    {"PackageCode": "TCACA_007", "PackageName": "包A", "CycleRemainCapacity": "4077", "CycleTotalCapacity": "4177"},
+                    {"PackageCode": "TCACA_008", "PackageName": "包B", "CycleRemainCapacity": "262.63", "CycleCapacitySize": "500"},
+                    {"PackageName": "平台奖励积分", "CycleRemainCapacity": "4077"}
+                ]
+            }
+        });
+        let packs = wb_packages_from(&body);
+        assert_eq!(packs.len(), 2, "coded detail packs only: {packs:?}");
+        assert_eq!(packs[0]["code"], json!("TCACA_007"));
+        assert_eq!(packs[0]["source"], json!("包A"));
+        assert_eq!(packs[0]["remaining"], json!(4077.0));
+        assert_eq!(packs[0]["total"], json!(4177.0));
+        assert_eq!(packs[0]["expire_time"], Value::Null, "summary 包无到期字段 → null，不再伪造 2100");
+        assert_eq!(packs[1]["code"], json!("TCACA_008"));
+        assert_eq!(packs[1]["remaining"], json!(262.63));
+        assert_eq!(packs[1]["total"], json!(500.0));
+
+        // 聚合父容器（无 code，子树含带 code 明细）被跳过
+        let nested = json!({"data": {"Summary": {"CycleRemainCapacity": "1500", "Items": [
+            {"PackageCode": "P1", "PackageName": "包", "CycleRemainCapacity": "1500", "CycleCapacitySize": "1500"}
+        ]}}});
+        let np = wb_packages_from(&nested);
+        assert_eq!(np.len(), 1);
+        assert_eq!(np[0]["code"], json!("P1"));
+
+        // 无任何带 code 明细的旧结构：无 code 真实包保留
+        let legacy = json!({"data": {"Packages": [{"PackageName": "旧包", "CycleRemainCapacity": "10"}]}});
+        let lp = wb_packages_from(&legacy);
+        assert_eq!(lp.len(), 1);
+        assert_eq!(lp[0]["source"], json!("旧包"));
+        assert_eq!(lp[0]["code"], Value::Null);
+    }
+
+    #[test]
+    fn wb_package_codes_dedup_preserve_order_and_body_shape() {
+        let body = json!({"data": {"Packages": [
+            {"PackageCode": "P2", "CycleRemainCapacity": "1"},
+            {"PackageCode": 123, "CycleRemainCapacity": "1"},
+            {"PackageCode": "P2", "CycleRemainCapacity": "1"}
+        ], "CreditGroups": [{"Name": "平台奖励积分", "CycleRemainCapacity": "2"}]}});
+        let codes = wb_package_codes_from(&body);
+        assert_eq!(codes, vec!["P2".to_string(), "123".to_string()]);
+        let req = build_paid_free_body(&codes);
+        assert_eq!(req, json!({"PackageCodes": ["P2", "123"], "PageNumber": 1, "PageSize": 100}));
+    }
+
+    #[test]
+    fn wb_merge_prefers_enriched_by_package_code() {
+        let enriched = vec![json!({"kind": "通用", "source": "新名A", "code": "A", "remaining": 100.0, "total": 100.0, "expire_time": 2000})];
+        let summary = vec![
+            json!({"kind": "通用", "source": "旧名A", "code": "A", "remaining": 100.0, "total": 100.0, "expire_time": null}),
+            json!({"kind": "通用", "source": "摘要B", "code": "B", "remaining": 5.0, "total": 5.0, "expire_time": null}),
+            json!({"kind": "通用", "source": "无码包", "code": null, "remaining": 1.0, "total": 1.0, "expire_time": null}),
+        ];
+        let merged = wb_merge_packs(enriched, summary);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0]["source"], json!("新名A"));
+        assert_eq!(merged[0]["expire_time"], json!(2000));
+        assert_eq!(merged[1]["code"], json!("B"));
+        assert_eq!(merged[2]["source"], json!("无码包"));
+        let earliest = merged.iter().filter_map(|p| p.get("expire_time").and_then(|v| v.as_i64())).min();
+        assert_eq!(earliest, Some(2000), "null 到期不参与最早到期");
+    }
+
+    #[test]
+    fn wb_trial_pack_expiry_is_next_month_start_cst() {
+        // 2026-12-20 10:00 CST → 2027-01-01 00:00 CST（12 月跨年）
+        assert_eq!(next_month_start_ts(ts("2026-12-20T02:00:00Z")), ts("2026-12-31T16:00:00Z"));
+        // 2026-11-05 08:00 CST → 2026-12-01 00:00 CST
+        assert_eq!(next_month_start_ts(ts("2026-11-05T00:00:00Z")), ts("2026-11-30T16:00:00Z"));
+        // 2026-12-31 23:59 CST 仍在 12 月 → 次年 1 月 1 日
+        assert_eq!(next_month_start_ts(ts("2026-12-31T15:59:00Z")), ts("2026-12-31T16:00:00Z"));
+    }
+
+    #[test]
+    fn wb_finalize_sorts_by_expiry_and_flags_soon() {
+        let now = ts("2026-12-28T04:00:00Z"); // 北京 12-28 12:00；+7 天 = 2027-01-04
+        let mut packs = vec![
+            json!({"kind": "通用", "source": "个人版国内运营裂变包", "code": "A", "remaining": 1.0, "total": 1.0, "expire_time": ts("2035-01-23T02:00:00Z")}),
+            json!({"kind": "通用", "source": "CodeBuddy个人体验版", "code": "B", "remaining": 1.0, "total": 1.0, "expire_time": ts("2035-01-23T02:00:00Z")}),
+            json!({"kind": "通用", "source": "未知到期包", "code": "C", "remaining": 1.0, "total": 1.0, "expire_time": null}),
+        ];
+        finalize_wb_packs(&mut packs, now);
+        let trial_ts = ts("2026-12-31T16:00:00Z");
+        assert_eq!(packs[0]["source"], json!("CodeBuddy个人体验版"), "体验版改期后排最前");
+        assert_eq!(packs[0]["expire_time"], json!(trial_ts));
+        assert_eq!(packs[0]["expire_soon"], json!(true), "距次月 1 日不足 7 天");
+        assert_eq!(packs[1]["source"], json!("个人版国内运营裂变包"));
+        assert_eq!(packs[1]["expire_soon"], json!(false));
+        assert_eq!(packs[2]["source"], json!("未知到期包"), "无到期排最后");
+        assert_eq!(packs[2]["expire_time"], Value::Null);
+        assert_eq!(packs[2]["expire_soon"], json!(false));
+        // 月中看：次月 1 日不在 7 日内
+        let mut mid = packs.clone();
+        finalize_wb_packs(&mut mid, ts("2026-12-16T04:00:00Z"));
+        let trial = mid.iter().find(|p| p["code"] == json!("B")).unwrap();
+        assert_eq!(trial["expire_time"], json!(ts("2026-12-31T16:00:00Z")));
+        assert_eq!(trial["expire_soon"], json!(false));
+        let earliest = mid.iter().filter_map(|p| p.get("expire_time").and_then(|v| v.as_i64())).min();
+        assert_eq!(earliest, Some(ts("2026-12-31T16:00:00Z")));
     }
 }
