@@ -2,6 +2,11 @@
 
 本文件为 KernelSU / Magisk 自动更新弹窗的更新日志来源（`update.json` 的 `changelog` 字段指向本文件的 raw 纯 Markdown 地址）。
 
+## v0.5.53
+
+- **修复左滑后点击「删除」无反应**：账号卡前景的 `anchoredDraggable` 拖拽命中区之前放在 `.offset` 之前，卡片滑开后其透明命中区仍覆盖整行宽度，把右侧露出的「删除」按钮点击截走了。现将 `.offset` 调整到 `.anchoredDraggable` 之前，让拖拽/点击命中区随卡片一起平移，露出区域点击落到删除按钮 → 正常弹出二次确认 `GlassDialog`；并去掉点击时重复的收起动画调用（由现有 `LaunchedEffect` 统一收起）。
+- **底栏尾部加号/刷新圆钮改为当前强调色填充**：`GlassIconButton` 的 `fill` 只在无 `backdrop` 时生效，故尾部按钮改为 `fill = MiuixTheme.colorScheme.primary`（当前主题强调色，随深浅色/莫奈动态取色，实心正圆）、图标 `tint = onPrimary`，仍与底栏等高（`size = navHeight`，普通 52dp / 大字 68dp），保留按压缩放与阴影；顶栏玻璃按钮等其它组件不变。
+
 ## v0.5.52
 
 - **底栏尾部圆钮与底栏等高对齐**：账号页「＋（添加账号）」/ 日志页「刷新日志」的尾部玻璃圆钮此前用 `GlassIconButton` 默认直径 44dp，而底栏胶囊高度是 52dp（大字模式下 68dp），且 `GlassNavigationBarLayout` 对尾部操作只做垂直居中、不会拉伸，所以按钮看起来比底栏矮一圈。现在按官方文档显式给尾部 `GlassIconButton` 传 `size = navHeight`（普通 52dp / 大字模式 68dp），圆钮直径与胶囊高度完全一致、上下齐平，仍保持正圆玻璃质感；其余功能与行为不变。

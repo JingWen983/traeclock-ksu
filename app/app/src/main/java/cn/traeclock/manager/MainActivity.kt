@@ -774,13 +774,13 @@ fun TraeClockApp() {
                                 {
                                     GlassIconButton(
                                         onClick = { if (tab == 1) showAddSheet = true else logRefreshTick++ },
-                                        backdrop = backdrop,
+                                        fill = MiuixTheme.colorScheme.primary,
                                         size = navHeight,
                                     ) {
                                         Symbol(
                                             symbol = if (tab == 1) MiuixIcons.Symbol.Add else MiuixIcons.Symbol.Refresh,
                                             contentDescription = if (tab == 1) "添加账号" else "刷新日志",
-                                            tint = MiuixTheme.colorScheme.onBackground,
+                                            tint = MiuixTheme.colorScheme.onPrimary,
                                         )
                                     }
                                 }
@@ -1485,9 +1485,6 @@ fun AccountsPage(
                                     .clickable(enabled = ("delete:$aKey" !in busyKeys)) {
                                         menuKey = null
                                         openDeleteKey = null
-                                        if (swipeState.currentValue != AccountSwipeAnchor.Closed) {
-                                            appScope.launch { swipeState.animateTo(AccountSwipeAnchor.Closed) }
-                                        }
                                         pendingDelete = a
                                     },
                                 contentAlignment = Alignment.Center,
@@ -1506,6 +1503,10 @@ fun AccountsPage(
                         AppCard(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .offset {
+                                    val off = try { swipeState.requireOffset() } catch (_: IllegalStateException) { 0f }
+                                    IntOffset(off.roundToInt(), 0)
+                                }
                                 .anchoredDraggable(
                                     state = swipeState,
                                     orientation = Orientation.Horizontal,
@@ -1515,10 +1516,6 @@ fun AccountsPage(
                                         positionalThreshold = { distance: Float -> distance * 0.4f },
                                     ),
                                 )
-                                .offset {
-                                    val off = try { swipeState.requireOffset() } catch (_: IllegalStateException) { 0f }
-                                    IntOffset(off.roundToInt(), 0)
-                                }
                                 .pointerInput(aKey, haptic) {
                                     detectTapGestures(
                                         onLongPress = {
