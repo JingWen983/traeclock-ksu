@@ -51,6 +51,9 @@ class TraeLoginCatcher(
                     continue
                 }
                 client.use { conn ->
+                    // ServerSocket.soTimeout only covers accept(); cap stalled clients too
+                    // so a half-open connection cannot block the loop from real callbacks.
+                    conn.soTimeout = 5000
                     val url = try {
                         readCallbackUrl(conn.getInputStream())
                     } catch (e: Exception) {

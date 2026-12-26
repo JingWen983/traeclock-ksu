@@ -1,7 +1,9 @@
 package cn.traeclock.manager
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,7 +18,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -27,31 +29,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import androidx.compose.foundation.background
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.glass.GlassCard
 import top.yukonga.miuix.kmp.glass.GlassDialog
 import top.yukonga.miuix.kmp.glass.GlassDialogButton
 import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
-import top.yukonga.miuix.kmp.glass.GlassCard
+import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /** Repository / project links shown on the About page. */
 private const val REPO_URL = "https://github.com/JingWen983/traeclock-ksu"
@@ -59,68 +57,88 @@ private const val ISSUES_URL = "$REPO_URL/issues"
 private const val UPSTREAM_URL = "https://github.com/smart-open/TraeWorkAssistant"
 private const val GPL_URL = "https://www.gnu.org/licenses/gpl-3.0.txt"
 
+private data class AboutAppMeta(
+    val versionName: String,
+    val versionCode: Long,
+    val icon: ImageBitmap?,
+)
+
 /**
  * About page, modelled on HyperNavBar's `AboutPage` (AGPL/GPL-3.0 upstream):
  * a floating logo block (app icon + name + version) that fades out as the list
  * scrolls under it, followed by link cards and a credits dialog.
  *
- * Differences from upstream are deliberate and structural: no `textureBlur`
- * card backdrop (this app has no per-card screenshot layer — the glass pill
- * samples the page itself), and no "based on template" line.
+ * v0.5.50: package icon/meta decoded off the main thread, external links have a
+ * copy-to-clipboard + Snackbar fallback, list state is hoisted to the shell, and
+ * logo alpha runs in graphicsLayer draw phase (no per-frame recomposition).
  */
 @Composable
-fun AboutPage() {
+fun AboutPage(
+    listState: LazyListState,
+    notify: (String) -> Unit,
+) {
     val ctx = LocalContext.current
-    val uriHandler = LocalUriHandler.current
+    val clipboard = LocalClipboardManager.current
     val density = LocalDensity.current
 
-    // Launcher icon straight from the package manager → always identical to the
-    // home-screen tile (upstream does the same).
+    val openExternal: (String) -> Unit = remember(ctx, clipboard, notify) {
+        { url ->
+            val ok = runCatching {
+                ctx.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                        .addCategory(Intent.CATEGORY_BROWSABLE),
+                )
+            }.isSuccess
+            if (!ok) {
+                clipboard.setText(AnnotatedString(url))
+                notify("打不开链接，链接已复制到剪贴板")
+            }
+        }
+    }
+
+    // Decode launcher icon + read package version on IO (never in composition).
     val iconPx = with(density) { 96.dp.roundToPx() }
-    val appIcon = remember(ctx, iconPx) {
-        runCatching {
-            ctx.packageManager.getApplicationIcon(ctx.applicationInfo)
-                .toBitmap(iconPx, iconPx)
-                .asImageBitmap()
+    var meta by remember { mutableStateOf<AboutAppMeta?>(null) }
+    LaunchedEffect(iconPx) {
+        meta = runIoCatching {
+            val pInfo = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+            @Suppress("DEPRECATION")
+            val vc = if (android.os.Build.VERSION.SDK_INT >= 28) pInfo.longVersionCode else pInfo.versionCode.toLong()
+            val bmp = runCatching {
+                ctx.packageManager.getApplicationIcon(ctx.applicationInfo)
+                    .toBitmap(iconPx, iconPx)
+                    .asImageBitmap()
+            }.getOrNull()
+            AboutAppMeta(pInfo.versionName ?: "—", vc, bmp)
         }.getOrNull()
     }
+    val appIcon = meta?.icon
+    val versionName = meta?.versionName ?: "—"
+    val versionCodeText = meta?.let { it.versionCode.toString() } ?: "—"
 
-    val pkg = remember(ctx) {
-        runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0) }.getOrNull()
-    }
-    val versionName = pkg?.versionName ?: "—"
-    @Suppress("DEPRECATION")
-    val versionCode =
-        if (android.os.Build.VERSION.SDK_INT >= 28) pkg?.longVersionCode ?: 0L
-        else pkg?.versionCode?.toLong() ?: 0L
-
-    // The module ships separately from the APK (same version for now, but they
-    // can drift) — show what is actually installed in /data/adb/modules.
+    // The module ships separately from the APK — show what is installed in /data/adb/modules.
     var moduleVersion by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { moduleVersion = RootCtl.moduleVersion() }
+        moduleVersion = runIoCatching { RootCtl.moduleVersion() }.getOrNull()
     }
 
     var showCredits by remember { mutableStateOf(false) }
 
-    val listState = rememberLazyListState()
     var logoHeight by remember { mutableStateOf(0.dp) }
-    // 0 = logo fully visible, 1 = list scrolled past it (logo gone)
-    val progress by remember {
+    // dp-derived fade range (fixes pixel/dp mix across screen densities).
+    val fadeRangePx = with(density) { (if (logoHeight > 0.dp) logoHeight else 180.dp).toPx() }
+    // Coarse boolean threshold only (no continuous float recomposition). At the
+    // threshold alpha is already 0f, so removing from composition has zero pop
+    // and keeps invisible text out of the accessibility tree.
+    val logoGone by remember(fadeRangePx) {
         derivedStateOf {
-            if (listState.firstVisibleItemIndex > 0) {
-                1f
-            } else {
-                (listState.firstVisibleItemScrollOffset / 420f).coerceIn(0f, 1f)
-            }
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset >= fadeRangePx
         }
     }
 
     val topInset = LocalPageInsets.current.calculateTopPadding()
     val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    // 背景不再自绘 shader：直接用主题底色（深色纯黑 / 浅色 Miuix 背景），
-    // 玻璃质感交给 miuix-glass 的卡片与顶栏。
     Box(
         Modifier
             .fillMaxSize()
@@ -133,11 +151,9 @@ fun AboutPage() {
                 start = 12.dp,
                 end = 12.dp,
                 top = topInset + 8.dp,
-                // no glass bar on this sub-page: just clear the system nav area
                 bottom = navInset + 28.dp,
             ),
         ) {
-            // room for the floating logo block (top padding 8 + logo box 28 + gap 8)
             item { Spacer(Modifier.height(logoHeight + 44.dp)) }
 
             item {
@@ -148,12 +164,12 @@ fun AboutPage() {
                         ArrowPreference(
                             title = "源代码",
                             summary = "github.com/JingWen983/traeclock-ksu",
-                            onClick = { uriHandler.openUri(REPO_URL) },
+                            onClick = { openExternal(REPO_URL) },
                         )
                         ArrowPreference(
                             title = "问题反馈",
                             summary = "GitHub Issues（附机型 + 日志更容易定位）",
-                            onClick = { uriHandler.openUri(ISSUES_URL) },
+                            onClick = { openExternal(ISSUES_URL) },
                         )
                     }
                 }
@@ -167,7 +183,7 @@ fun AboutPage() {
                         ArrowPreference(
                             title = "开源许可",
                             summary = "GPL-3.0（整体）",
-                            onClick = { uriHandler.openUri(GPL_URL) },
+                            onClick = { openExternal(GPL_URL) },
                         )
                         ArrowPreference(
                             title = "上游项目与致谢",
@@ -183,7 +199,7 @@ fun AboutPage() {
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 ) {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                        InfoLine("管理器版本", "$versionName ($versionCode)")
+                        InfoLine("管理器版本", "$versionName ($versionCodeText)")
                         InfoLine("模块版本", moduleVersion ?: "未检测到")
                         InfoLine("技术栈", "Miuix ${BuildConfig.MIUIX_VERSION.substringBefore('-')} · Compose · Miuix Glass · libsu")
                         InfoLine("数据位置", "/data/adb/traeclock（仅 root 可读）")
@@ -207,53 +223,57 @@ fun AboutPage() {
             }
         }
 
-        // floating logo block (fades + drifts up as the list scrolls under it)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = topInset + 28.dp)
-                .alpha(1f - progress)
-                .onSizeChanged { logoHeight = with(density) { it.height.toDp() } },
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Box(
-                Modifier
-                    .size(96.dp)
-                    .clip(RoundedCornerShape(26.dp)),
-                contentAlignment = Alignment.Center,
+        // Floating logo block: alpha updated in draw phase via graphicsLayer.
+        if (!logoGone) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = topInset + 28.dp)
+                    .graphicsLayer {
+                        val f = if (listState.firstVisibleItemIndex > 0) {
+                            1f
+                        } else {
+                            (listState.firstVisibleItemScrollOffset / fadeRangePx).coerceIn(0f, 1f)
+                        }
+                        alpha = 1f - f
+                    }
+                    .onSizeChanged { logoHeight = with(density) { it.height.toDp() } },
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                if (appIcon != null) {
-                    Image(
-                        bitmap = appIcon,
-                        contentDescription = null,
-                        modifier = Modifier.size(96.dp),
-                    )
-                } else {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(26.dp)),
-                    )
+                Box(
+                    Modifier
+                        .size(96.dp)
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(MiuixTheme.colorScheme.surfaceContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (appIcon != null) {
+                        Image(
+                            bitmap = appIcon,
+                            contentDescription = null,
+                            modifier = Modifier.size(96.dp),
+                        )
+                    }
                 }
+                Text(
+                    text = "TraeClock",
+                    modifier = Modifier.padding(top = 12.dp, bottom = 2.dp),
+                    color = MiuixTheme.colorScheme.onBackground,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 32.sp,
+                )
+                Text(
+                    text = "版本 $versionName ($versionCodeText)",
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    fontSize = 14.sp,
+                )
+                Text(
+                    text = "签到守护 · KernelSU 模块",
+                    modifier = Modifier.padding(top = 2.dp),
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    fontSize = 12.sp,
+                )
             }
-            Text(
-                text = "TraeClock",
-                modifier = Modifier.padding(top = 12.dp, bottom = 2.dp),
-                color = MiuixTheme.colorScheme.onBackground,
-                fontWeight = FontWeight.Bold,
-                fontSize = 32.sp,
-            )
-            Text(
-                text = "版本 $versionName ($versionCode)",
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                fontSize = 14.sp,
-            )
-            Text(
-                text = "签到守护 · KernelSU 模块",
-                modifier = Modifier.padding(top = 2.dp),
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                fontSize = 12.sp,
-            )
         }
     }
 
@@ -268,10 +288,9 @@ fun AboutPage() {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             CreditLine(
-                "TraeWorkAssistant",
-                "MIT · 三应用签到 / 防风控 / 凭证链路的移植来源",
-                UPSTREAM_URL,
-                uriHandler,
+                name = "TraeWorkAssistant",
+                summary = "MIT · 三应用签到 / 防风控 / 凭证链路的移植来源",
+                onClick = { openExternal(UPSTREAM_URL) },
             )
             Text(
                 "第三方组件：Miuix（HyperOS Compose 组件，含 miuix-glass 玻璃材质 / miuix-blur 背景采样）、" +
@@ -283,7 +302,7 @@ fun AboutPage() {
                 onClick = { showCredits = false },
                 modifier = Modifier.fillMaxWidth(),
                 role = GlassDialogButtonRole.Primary,
-            ) { Text("关闭") }
+            ) { Text("关闭", style = MiuixTheme.textStyles.button) }
         }
     }
 }
@@ -302,13 +321,11 @@ private fun InfoLine(label: String, value: String) {
 private fun CreditLine(
     name: String,
     summary: String,
-    url: String,
-    uriHandler: androidx.compose.ui.platform.UriHandler,
+    onClick: () -> Unit,
 ) {
-    // v0.5.46: 致谢条目也是 GlassCard(onClick)——放在 GlassDialog 玻璃面上仍是一块可点的玻璃。
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
-        onClick = { uriHandler.openUri(url) },
+        onClick = onClick,
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp)) {
             Text(

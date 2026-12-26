@@ -102,6 +102,24 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.viewinterop.AndroidView
 
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import com.google.gson.JsonObject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
+import top.yukonga.miuix.kmp.basic.SnackbarDuration
+import top.yukonga.miuix.kmp.basic.SnackbarHost
+import top.yukonga.miuix.kmp.basic.SnackbarHostState
+import java.util.concurrent.atomic.AtomicInteger
+
 /** Scaffold inner paddings passed down so pages can scroll UNDER the blurred top bar. */
 val LocalPageInsets = androidx.compose.runtime.staticCompositionLocalOf { androidx.compose.foundation.layout.PaddingValues(0.dp) }
 /** Measured vertical footprint of the liquid-glass bottom bar (pill height +
@@ -174,172 +192,286 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable
-fun TraeClockApp() {
-    // 莫奈取色：Android 12+ 直接从系统壁纸派生主题色（13+ 读 theme_customization_overlay_packages 的种子色，
-    // 12 读 system_accent* MD3 角色），深浅仍跟随系统。低于 12 没有系统 palette，退回 Miuix 默认调色板。
-    val controller = remember {
-        top.yukonga.miuix.kmp.theme.ThemeController(
-            colorSchemeMode = if (android.os.Build.VERSION.SDK_INT >= 31) {
-                top.yukonga.miuix.kmp.theme.ColorSchemeMode.MonetSystem
-            } else {
-                top.yukonga.miuix.kmp.theme.ColorSchemeMode.System
-            },
+private fun JsonObject?.strField(key: String): String? =
+    runCatching { this?.get(key)?.takeIf { !it.isJsonNull }?.asString }.getOrNull()
+
+private fun JsonObject?.boolField(key: String): Boolean? =
+    runCatching { this?.get(key)?.takeIf { !it.isJsonNull }?.asBoolean }.getOrNull()
+
+/** Monotonic-key log row so LazyColumn never sees duplicate keys on repeated log lines. */
+data class LogLineItem(val key: String, val text: String)
+
+class SnackbarNotifier(
+    private val state: SnackbarHostState,
+    private val scope: CoroutineScope,
+) {
+    private var lastMsg: String? = null
+    private var lastAtMs: Long = 0L
+
+    fun show(msg: String, long: Boolean = msg.startsWith("❌")) {
+        if (msg.isEmpty()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (msg == lastMsg && now - lastAtMs < 2000L) return
+        lastMsg = msg
+        lastAtMs = now
+        scope.launch {
+            state.showSnackbar(
+                message = msg,
+                withDismissAction = true,
+                duration = if (long) SnackbarDuration.Long else SnackbarDuration.Short,
+            )
+        }
+    }
+}
+
+class HomeUiState(initialStatus: StatusView?, initialCredits: CreditsSnapshot?) {
+    var status by mutableStateOf(initialStatus)
+    var snapshot by mutableStateOf(initialCredits)
+    var diffs by mutableStateOf<List<CreditDiffRow>>(emptyList())
+    var busy by mutableStateOf(false)
+    var refreshing by mutableStateOf(false)
+    var expandedPacks by mutableStateOf(setOf<String>())
+    var diffExpanded by mutableStateOf(false)
+}
+
+data class SettingsDraft(
+    val startH: Int,
+    val startM: Int,
+    val endH: Int,
+    val endM: Int,
+    val gap: String,
+    val jitter: Boolean,
+    val flavor: String,
+) {
+    companion object {
+        fun fromStatus(s: StatusView): SettingsDraft = SettingsDraft(
+            startH = (s.windowStart / 60).coerceIn(0, 23),
+            startM = (s.windowStart % 60).coerceIn(0, 59),
+            endH = ((s.windowEnd % 1440) / 60).coerceIn(0, 23),
+            endM = (s.windowEnd % 60).coerceIn(0, 59),
+            gap = s.accountGap.toString(),
+            jitter = s.jitter,
+            flavor = s.platformFlavor,
         )
     }
-    top.yukonga.miuix.kmp.theme.MiuixTheme(controller = controller) {
-        var tab by remember { mutableIntStateOf(0) }
-        // 关于页：二级页面（顶栏返回、隐藏玻璃底栏），从设置页入口进入
-        var showAbout by remember { mutableStateOf(false) }
-        // v0.5.46: 根级 Glass FAB 的状态（账号页 → 添加账号底栏；日志页 → 刷新 tick）
-        var showAddSheet by remember { mutableStateOf(false) }
-        var logRefreshTick by remember { mutableIntStateOf(0) }
-        // 系统返回手势在关于页回到设置，而不是直接退出应用
-        androidx.activity.compose.BackHandler(enabled = showAbout) { showAbout = false }
-        val tabs = listOf("主页", "账号", "日志", "设置")
-        val icons = listOf(
-            MiuixIcons.Symbol.HomeScreen,
-            MiuixIcons.Symbol.Contacts,
-            MiuixIcons.Symbol.Notes,
-            MiuixIcons.Symbol.Settings,
-        )
+}
 
-        // 视觉效果统一交给 miuix-glass / miuix-material：顶栏 progressiveBlur、底栏玻璃胶囊、
-        // 玻璃面板全由库渲染（内部就是 miuix-material 的玻璃材质 + RuntimeShader 描边），
-        // 应用侧不再自绘 shader / 反光 / 折射。API < 33 时库自带纯色回退。
-        val isDarkTheme = androidx.compose.foundation.isSystemInDarkTheme()
-        // 颜色全部来自当前调色板（莫奈取色后即壁纸色系），不写死 hex。
-        val appBackground = if (isDarkTheme) Color.Black else MiuixTheme.colorScheme.background
+class SettingsUiHolder {
+    var loaded by mutableStateOf(false)
+    var loadFailed by mutableStateOf(false)
+    var status by mutableStateOf<StatusView?>(null)
+    var draft by mutableStateOf<SettingsDraft?>(null)
+    var baseline by mutableStateOf<SettingsDraft?>(null)
+    var saving by mutableStateOf(false)
+    var saveError by mutableStateOf<String?>(null)
+}
 
-        // 玻璃要采样的内容层：内容画进 layer，玻璃表面的模糊/折射从它取
-        val backdrop = rememberLayerBackdrop {
-            drawRect(appBackground)
-            drawContent()
+class LogUiHolder {
+    var items by mutableStateOf<List<LogLineItem>>(emptyList())
+    var loaded by mutableStateOf(false)
+    var loadFailed by mutableStateOf(false)
+    var cleaning by mutableStateOf(false)
+}
+
+private fun openUrlInBrowser(url: String): Boolean = runCatching {
+    val view = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+    view.addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+    view.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    // 走选择器交到浏览器手里：装了 Trae 客户端时 www.trae.cn 的 App Link 会抢走授权页
+    val chooser = android.content.Intent.createChooser(view, "选择浏览器登录")
+    chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    RootCtlAppContextHolder.context.startActivity(chooser)
+}.isSuccess
+
+/**
+ * Process-scoped login orchestrator: lives in TraeClockApp (outside AnimatedContent)
+ * so switching tabs never cancels an in-flight OAuth flow or leaks a poller/listener.
+ * All UI mutation happens on Main (appScope defaults to Android main dispatcher).
+ */
+class LoginFlowController(
+    private val scope: CoroutineScope,
+    private val notify: (String) -> Unit,
+    private val onAccountsChanged: () -> Unit,
+) {
+    var activeFlow by mutableStateOf<String?>(null)
+        private set
+    var lastFlow by mutableStateOf<String?>(null)
+        private set
+    var traeUrl by mutableStateOf<String?>(null)
+        private set
+    var wbUrl by mutableStateOf<String?>(null)
+        private set
+
+    private var wbState: String? = null
+    private var flowJob: Job? = null
+    private var generation: Int = 0
+    private var catcher: TraeLoginCatcher? = null
+
+    private fun updateActive(app: String?) {
+        activeFlow = app
+        if (app != null) lastFlow = app
+    }
+
+    private fun clearFlowFields() {
+        updateActive(null)
+        traeUrl = null
+        wbState = null
+        wbUrl = null
+    }
+
+    /** User-initiated cancel / supersede (called from Main UI callbacks only). */
+    fun cancelFlow() {
+        generation++
+        val job = flowJob
+        flowJob = null
+        job?.cancel()
+        catcher?.stop()
+        catcher = null
+        clearFlowFields()
+    }
+
+    /**
+     * Completion cleanup from inside/outside flowJob. Never cancels the currently
+     * executing job itself so Snackbar reporting after cleanup still completes.
+     */
+    private fun finishInternal(selfJob: Job?) {
+        generation++
+        catcher?.stop()
+        catcher = null
+        val job = flowJob
+        flowJob = null
+        if (job != null && job != selfJob) job.cancel()
+        clearFlowFields()
+    }
+
+    fun reopenBrowser() {
+        val target = if (activeFlow == "trae") traeUrl else if (activeFlow == "wb") wbUrl else null
+        if (target == null || !openUrlInBrowser(target)) {
+            notify("❌ 打不开浏览器，请确认已安装浏览器应用")
         }
+    }
 
-        // 底栏 footprint：胶囊高度 + 外边距 + 系统导航条 inset（FAB / 页面底部据此让位）
-        // 底栏：悬浮胶囊（横向留边，不再贴边拉满）+ 高度收到 52dp（25dp 图标 + 11sp 标签仍放得下）
-        val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val captionInset = WindowInsets.captionBar.asPaddingValues().calculateBottomPadding()
-        // 高度按库的实际排版算：内容 = 内边距 6dp×2 + 图标 25dp + 标签行高。
-        // 库在 fontScale >= 1.6 时把标签从 11sp 切成 16sp（GlassNavigationBar.kt:265），
-        // 高度必须跟着放大，否则大字模式标签会被裁掉。
-        val navHeight = if (LocalDensity.current.fontScale >= 1.6f) 68.dp else 52.dp
-        // 库还会在胶囊下方自己补一段系统条间距，映射见 GlassNavigationBar.kt:337-342。
-        // 页面让位必须复算同一套值，否则最后一张卡会被悬浮胶囊压住。
-        val systemBottom = maxOf(navInset, captionInset)
-        val barBottomPad = when {
-            systemBottom <= 16.dp -> 20.dp
-            systemBottom >= 28.dp -> systemBottom
-            else -> 12.dp + systemBottom
+    private fun runTraeExchange(cbUrl: String, gen: Int) {
+        if (gen != generation) return
+        catcher?.stop()
+        catcher = null
+        flowJob = scope.launch {
+            val self = kotlinx.coroutines.currentCoroutineContext()[Job]
+            val r = runIoCatching { RootCtl.traeCallback(cbUrl) }.getOrNull()
+            if (gen != generation) return@launch
+            val j = r?.json()
+            val ok = j.boolField("ok") == true
+            val msg = if (ok) {
+                "✅ Trae 登录成功：" + (j.strField("name") ?: j.strField("user_id") ?: "")
+            } else {
+                "❌ " + (j.strField("error") ?: r?.stdout?.take(160) ?: "登录回调处理失败")
+            }
+            finishInternal(self)
+            notify(msg)
+            if (ok) onAccountsChanged()
         }
-        val barSpace = navHeight + barBottomPad + 8.dp
+    }
 
-        Box(Modifier.fillMaxSize().background(appBackground)) {
-            top.yukonga.miuix.kmp.basic.Scaffold(
-                modifier = Modifier.fillMaxSize(),
-                containerColor = androidx.compose.ui.graphics.Color.Transparent,
-                contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
-                topBar = {
-                    // 关于页走二级页面顶栏（返回箭头）；其余沿用标签标题
-                    GlassTopAppBar(
-                        title = if (showAbout) "关于" else tabs[tab],
-                        backdrop = backdrop,
-                        progressiveBlur = true,
-                        navigationIcon = {
-                            if (showAbout) {
-                                GlassIconButton(
-                                    onClick = { showAbout = false },
-                                    backdrop = backdrop,
-                                ) {
-                                    Symbol(
-                                        symbol = MiuixIcons.Symbol.Back,
-                                        contentDescription = "返回",
-                                        tint = MiuixTheme.colorScheme.onBackground,
-                                    )
-                                }
-                            }
-                        },
-                    )
-                },
-            ) { innerPadding ->
-                // v0.5.48: 页面、底栏、根级 FAB 一并放进 Scaffold 的 content（body）。
-                // Miuix ScaffoldLayout 先画 body、最后画 root popup host（GlassBottomSheet /
-                // GlassDialog / GlassDropdownPreference 弹层），所以弹层与遮罩现在会盖住
-                // 底栏和 FAB；底栏/FAB 仍在 layerBackdrop 采样 Box 之外，不参与自采样。
-                Box(Modifier.fillMaxSize()) {
-                    // 内容铺满整屏，顶栏的渐进模糊才有东西可采
-                    CompositionLocalProvider(
-                        LocalPageInsets provides innerPadding,
-                        LocalBottomBarSpace provides barSpace,
-                        LocalAppBackground provides appBackground,
-                        LocalAppBackdrop provides backdrop,
-                    ) {
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .layerBackdrop(backdrop)
-                        ) {
-                            // 页面切换动画：淡入 + 轻微上浮（前进从下、返回从上），关于页也走同一条
-                            val pageKey = if (showAbout) -1 else tab
-                            AnimatedContent(
-                                targetState = pageKey,
-                                modifier = Modifier.fillMaxSize(),
-                                transitionSpec = {
-                                    val forward = targetState > initialState
-                                    val enter = fadeIn(tween(durationMillis = 220, delayMillis = 30)) +
-                                        slideInVertically(tween(durationMillis = 260)) { h ->
-                                            if (forward) h / 26 else -h / 26
-                                        }
-                                    enter togetherWith fadeOut(tween(durationMillis = 140))
-                                },
-                                label = "page",
-                            ) { key ->
-                                when (key) {
-                                    -1 -> AboutPage()
-                                    0 -> HomePage()
-                                    1 -> AccountsPage(showAddSheet = showAddSheet, onShowAddSheetChange = { showAddSheet = it })
-                                    2 -> LogPage(refreshTick = logRefreshTick)
-                                    else -> SettingsPage(onOpenAbout = { showAbout = true })
-                                }
-                            }
-                        }
-                    }
-                    if (!showAbout) {
-                        GlassNavigationBar(
-                            items = tabs.mapIndexed { index, label ->
-                                GlassNavigationItem(
-                                    icon = icons[index].toImageVector(),
-                                    label = label,
-                                    contentDescription = label,
-                                )
-                            },
-                            selectedIndex = tab,
-                            onSelect = { tab = it },
-                            backdrop = backdrop,
-                            height = navHeight,
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(horizontal = 14.dp),
-                        )
-                    }
-                    // v0.5.46: 根级玻璃 FAB（悬浮在玻璃导航栏上方；按当前页切换「添加账号 / 刷新日志」）
-                    // v0.5.48: 随底栏一起移进 Scaffold body，弹层打开时位于遮罩/弹层之下。
-                    if (!showAbout && (tab == 1 || tab == 2)) {
-                        GlassFloatingActionButton(
-                            onClick = { if (tab == 1) showAddSheet = true else logRefreshTick++ },
-                            backdrop = backdrop,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(end = 28.dp, bottom = barSpace + 12.dp),
-                        ) {
-                            FabIcon(
-                                if (tab == 1) MiuixIcons.Symbol.Add else MiuixIcons.Symbol.Refresh,
-                                if (tab == 1) "添加账号" else "刷新日志",
-                            )
-                        }
+    fun startTraeFlow() {
+        cancelFlow()
+        val gen = generation
+        val c = TraeLoginCatcher(
+            onCallback = { cb ->
+                scope.launch {
+                    if (gen == generation) runTraeExchange(cb, gen)
+                }
+            },
+            onError = { msg ->
+                scope.launch {
+                    if (gen == generation) {
+                        finishInternal(kotlinx.coroutines.currentCoroutineContext()[Job])
+                        notify("❌ 本机回调监听失败（端口 17388 被占用？$msg）")
                     }
                 }
+            },
+        )
+        catcher = c
+        c.start()
+        flowJob = scope.launch {
+            val self = kotlinx.coroutines.currentCoroutineContext()[Job]
+            val j = runIoCatching { RootCtl.traeLoginUrl() }.getOrNull()
+            if (gen != generation) {
+                c.stop()
+                return@launch
+            }
+            val u = j.strField("url")
+            if (u == null) {
+                finishInternal(self)
+                notify("❌ 生成授权链接失败")
+                return@launch
+            }
+            traeUrl = u
+            if (!openUrlInBrowser(u)) {
+                finishInternal(self)
+                notify("❌ 打不开浏览器")
+                return@launch
+            }
+            updateActive("trae")
+        }
+    }
+
+    fun startWbFlow() {
+        cancelFlow()
+        val gen = generation
+        flowJob = scope.launch {
+            val self = kotlinx.coroutines.currentCoroutineContext()[Job]
+            val j = runIoCatching { RootCtl.wbStart() }.getOrNull()
+            if (gen != generation) return@launch
+            val st = j.strField("state")
+            val u = j.strField("auth_url")
+            if (st == null || u == null) {
+                finishInternal(self)
+                notify("❌ 获取登录链接失败")
+                return@launch
+            }
+            wbState = st
+            wbUrl = u
+            if (!openUrlInBrowser(u)) {
+                finishInternal(self)
+                notify("❌ 打不开浏览器")
+                return@launch
+            }
+            updateActive("wb")
+            var consecutiveFails = 0
+            var iter = 0
+            while (iter < 100 && gen == generation) {
+                iter++
+                val r = runIoCatching { RootCtl.wbPoll(st) }.getOrNull()
+                if (gen != generation) return@launch
+                if (r == null) {
+                    consecutiveFails++
+                    if (consecutiveFails >= 5) {
+                        finishInternal(self)
+                        notify("❌ WorkBuddy 登录轮询连续失败，请重试")
+                        return@launch
+                    }
+                    delay(3000)
+                    continue
+                }
+                consecutiveFails = 0
+                val o = r.json()
+                if (o.boolField("pending") == true) {
+                    delay(3000)
+                } else if (o.boolField("ok") == true) {
+                    val who = o.strField("user_id") ?: ""
+                    finishInternal(self)
+                    notify("✅ WorkBuddy 登录成功" + (if (who.isNotEmpty()) "：$who" else ""))
+                    onAccountsChanged()
+                    return@launch
+                } else {
+                    finishInternal(self)
+                    notify("❌ " + (o.strField("error") ?: r.stdout.take(160)))
+                    return@launch
+                }
+            }
+            if (gen == generation) {
+                finishInternal(self)
+                notify("❌ 登录超时（5 分钟内未完成授权），请重试")
             }
         }
     }
@@ -375,87 +507,500 @@ fun AppCard(
     )
 }
 
+@Composable
+fun TraeClockApp() {
+    // 莫奈取色：Android 12+ 直接从系统壁纸派生主题色，深浅仍跟随系统；低于 12 退回默认调色板。
+    val controller = remember {
+        top.yukonga.miuix.kmp.theme.ThemeController(
+            colorSchemeMode = if (android.os.Build.VERSION.SDK_INT >= 31) {
+                top.yukonga.miuix.kmp.theme.ColorSchemeMode.MonetSystem
+            } else {
+                top.yukonga.miuix.kmp.theme.ColorSchemeMode.System
+            },
+        )
+    }
+    top.yukonga.miuix.kmp.theme.MiuixTheme(controller = controller) {
+        var tab by remember { mutableIntStateOf(0) }
+        var showAbout by remember { mutableStateOf(false) }
+        var showAddSheet by remember { mutableStateOf(false) }
+        var logRefreshTick by remember { mutableIntStateOf(0) }
+        var accountRefreshTick by remember { mutableIntStateOf(0) }
+        var accountFilter by remember { mutableStateOf<String?>(null) }
+        androidx.activity.compose.BackHandler(enabled = showAbout) { showAbout = false }
+        val tabs = listOf("主页", "账号", "日志", "设置")
+        val icons = listOf(
+            MiuixIcons.Symbol.HomeScreen,
+            MiuixIcons.Symbol.Contacts,
+            MiuixIcons.Symbol.Notes,
+            MiuixIcons.Symbol.Settings,
+        )
+
+        val isDarkTheme = androidx.compose.foundation.isSystemInDarkTheme()
+        val appBackground = if (isDarkTheme) Color.Black else MiuixTheme.colorScheme.background
+        val backdrop = rememberLayerBackdrop {
+            drawRect(appBackground)
+            drawContent()
+        }
+
+        val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val captionInset = WindowInsets.captionBar.asPaddingValues().calculateBottomPadding()
+        val navHeight = if (LocalDensity.current.fontScale >= 1.6f) 68.dp else 52.dp
+        val systemBottom = maxOf(navInset, captionInset)
+        val barBottomPad = when {
+            systemBottom <= 16.dp -> 20.dp
+            systemBottom >= 28.dp -> systemBottom
+            else -> 12.dp + systemBottom
+        }
+        val barSpace = navHeight + barBottomPad + 8.dp
+
+        // Hoisted state & coroutine scope: survive tab switches inside AnimatedContent
+        val appScope = rememberCoroutineScope()
+        val snackbarState = remember { SnackbarHostState() }
+        val notifier = remember(snackbarState, appScope) { SnackbarNotifier(snackbarState, appScope) }
+        val notify: (String) -> Unit = remember(notifier) { { msg -> notifier.show(msg) } }
+        val homeUi = remember { HomeUiState(DataCache.status, DataCache.credits) }
+        val settingsHolder = remember { SettingsUiHolder() }
+        val logHolder = remember { LogUiHolder() }
+        val loginController = remember {
+            LoginFlowController(
+                scope = appScope,
+                notify = { msg -> notifier.show(msg) },
+                onAccountsChanged = { accountRefreshTick++ },
+            )
+        }
+        val homeListState = rememberLazyListState()
+        val accountsListState = rememberLazyListState()
+        val logListState = rememberLazyListState()
+        val settingsListState = rememberLazyListState()
+        val aboutListState = rememberLazyListState()
+
+        Box(Modifier.fillMaxSize().background(appBackground)) {
+            top.yukonga.miuix.kmp.basic.Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                containerColor = Color.Transparent,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                topBar = {
+                    GlassTopAppBar(
+                        title = if (showAbout) "关于" else tabs[tab],
+                        backdrop = backdrop,
+                        progressiveBlur = true,
+                        navigationIcon = {
+                            if (showAbout) {
+                                GlassIconButton(
+                                    onClick = { showAbout = false },
+                                    backdrop = backdrop,
+                                ) {
+                                    Symbol(
+                                        symbol = MiuixIcons.Symbol.Back,
+                                        contentDescription = "返回",
+                                        tint = MiuixTheme.colorScheme.onBackground,
+                                    )
+                                }
+                            }
+                        },
+                    )
+                },
+                snackbarHost = {
+                    SnackbarHost(
+                        state = snackbarState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = if (showAbout) navInset + 12.dp else if (tab == 1 || tab == 2) barSpace + 76.dp else barSpace + 8.dp),
+                    )
+                },
+            ) { innerPadding ->
+                Box(Modifier.fillMaxSize()) {
+                    CompositionLocalProvider(
+                        LocalPageInsets provides innerPadding,
+                        LocalBottomBarSpace provides barSpace,
+                        LocalAppBackground provides appBackground,
+                        LocalAppBackdrop provides backdrop,
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .layerBackdrop(backdrop),
+                        ) {
+                            val pageKey = if (showAbout) -1 else tab
+                            val orderOf = { k: Int -> if (k == -1) tabs.size else k }
+                            AnimatedContent(
+                                targetState = pageKey,
+                                modifier = Modifier.fillMaxSize(),
+                                transitionSpec = {
+                                    val forward = orderOf(targetState) > orderOf(initialState)
+                                    val enter = fadeIn(tween(durationMillis = 220, delayMillis = 30)) +
+                                        slideInVertically(tween(durationMillis = 260)) { h ->
+                                            if (forward) h / 26 else -h / 26
+                                        }
+                                    enter togetherWith fadeOut(tween(durationMillis = 140))
+                                },
+                                label = "page",
+                            ) { key ->
+                                when (key) {
+                                    -1 -> AboutPage(listState = aboutListState, notify = notify)
+                                    0 -> HomePage(listState = homeListState, ui = homeUi, appScope = appScope, notify = notify)
+                                    1 -> AccountsPage(
+                                        listState = accountsListState,
+                                        filter = accountFilter,
+                                        onFilterChange = { accountFilter = it },
+                                        accountRefreshTick = accountRefreshTick,
+                                        appScope = appScope,
+                                        notify = notify,
+                                    )
+                                    2 -> LogPage(
+                                        listState = logListState,
+                                        holder = logHolder,
+                                        appScope = appScope,
+                                        notify = notify,
+                                        refreshTick = logRefreshTick,
+                                    )
+                                    else -> SettingsPage(
+                                        listState = settingsListState,
+                                        holder = settingsHolder,
+                                        appScope = appScope,
+                                        notify = notify,
+                                        onOpenAbout = { showAbout = true },
+                                    )
+                                }
+                            }
+                        }
+
+                        // Shell-owned dialogs & sheets (compose-popup draws above snackbar)
+                        val dialogFlow = loginController.activeFlow ?: loginController.lastFlow
+                        val isTraeDialog = dialogFlow == "trae"
+                        GlassDialog(
+                            show = loginController.activeFlow != null,
+                            title = if (isTraeDialog || dialogFlow == null) "浏览器授权" else "WorkBuddy 浏览器登录",
+                            onDismissRequest = { loginController.cancelFlow() },
+                            backdrop = LocalAppBackdrop.current,
+                        ) {
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(
+                                    if (isTraeDialog) {
+                                        "已在浏览器打开 Trae 授权页。登录完成后浏览器会跳回本机，这里随即显示结果。"
+                                    } else {
+                                        "已在浏览器打开 WorkBuddy 登录页。完成授权后这里会自动显示结果。"
+                                    },
+                                    style = MiuixTheme.textStyles.body2,
+                                    color = MiuixTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    if (isTraeDialog) {
+                                        "浏览器没自动打开的话，点下面按钮重试；授权页里若提示跳转失败，属正常，回到这里等结果即可。"
+                                    } else {
+                                        "浏览器没自动打开的话，点下面按钮重试；等待超过 5 分钟会自动结束，重新点登录即可。"
+                                    },
+                                    style = MiuixTheme.textStyles.footnote2,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    GlassDialogButton(
+                                        onClick = { loginController.cancelFlow() },
+                                        modifier = Modifier.weight(1f),
+                                        role = GlassDialogButtonRole.Normal,
+                                    ) { Text("取消", style = MiuixTheme.textStyles.button) }
+                                    GlassDialogButton(
+                                        onClick = { loginController.reopenBrowser() },
+                                        modifier = Modifier.weight(1f),
+                                        role = GlassDialogButtonRole.Primary,
+                                    ) { Text("重新打开浏览器", style = MiuixTheme.textStyles.button) }
+                                }
+                            }
+                        }
+
+                        GlassBottomSheet(
+                            show = showAddSheet,
+                            title = "添加账号",
+                            onDismissRequest = { showAddSheet = false },
+                            backdrop = LocalAppBackdrop.current,
+                        ) { innerPadding ->
+                            Column(
+                                Modifier
+                                    .padding(innerPadding)
+                                    .padding(horizontal = 8.dp)
+                                    .padding(bottom = 12.dp),
+                            ) {
+                                // v0.5.45: 登录入口只剩「点一下 → 打开系统浏览器」；应用内 WebView、
+                                // 粘贴 JWT、本机导入/自检都从 App 移除（CLI 子命令仍留给命令行用）。
+                                listOf(
+                                    Triple("Trae", "用浏览器登录（授权完成后自动返回）") { loginController.startTraeFlow() },
+                                    Triple("WorkBuddy", "用浏览器登录（授权完成后自动返回）") { loginController.startWbFlow() },
+                                ).forEach { (label, hint, action) ->
+                                    GlassCard(
+                                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                                        insideMargin = PaddingValues(0.dp),
+                                        onClick = {
+                                            showAddSheet = false
+                                            action()
+                                        },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column {
+                                                Text(label, style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
+                                                Text(
+                                                    hint,
+                                                    style = MiuixTheme.textStyles.footnote2,
+                                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                                )
+                                            }
+                                            Text("添加 ›", style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                    }
+                    if (!showAbout) {
+                        GlassNavigationBar(
+                            items = tabs.mapIndexed { index, label ->
+                                GlassNavigationItem(
+                                    icon = icons[index].toImageVector(),
+                                    label = label,
+                                    contentDescription = label,
+                                )
+                            },
+                            selectedIndex = tab,
+                            onSelect = { tab = it },
+                            backdrop = backdrop,
+                            height = navHeight,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 14.dp),
+                        )
+                    }
+                    if (!showAbout && (tab == 1 || tab == 2)) {
+                        GlassFloatingActionButton(
+                            onClick = { if (tab == 1) showAddSheet = true else logRefreshTick++ },
+                            backdrop = backdrop,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 28.dp, bottom = barSpace + 12.dp),
+                        ) {
+                            FabIcon(
+                                if (tab == 1) MiuixIcons.Symbol.Add else MiuixIcons.Symbol.Refresh,
+                                if (tab == 1) "添加账号" else "刷新日志",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── shared page scaffold (status gate) ───────────────────────────────────────
+
+class GateState {
+    var rootOk by mutableStateOf<Boolean?>(null)
+    var moduleOk by mutableStateOf<Boolean?>(null)
+    var probing by mutableStateOf(false)
+    var gen: Int = 0
+    var job: Job? = null
+}
 
 @Composable
 fun StatusGate(content: @Composable (refresh: () -> Unit) -> Unit) {
-    // RootCtl caches root/module probes process-wide; reuse them synchronously so
-    // every tab switch renders instantly instead of re-forking su shells.
-    val rootOk = RootCtl.isRootAvailable()
-    val moduleOk = rootOk && RootCtl.isModuleInstalled()
+    val scope = rememberCoroutineScope()
+    val gs = remember { GateState() }
+    val recheckState = rememberUpdatedState { forceRoot: Boolean ->
+        val myGen = ++gs.gen
+        gs.job?.cancel()
+        gs.probing = true
+        gs.job = scope.launch {
+            try {
+                val pair = RootCtl.probeAccess(forceRoot)
+                if (myGen != gs.gen) return@launch
+                gs.rootOk = pair.first
+                gs.moduleOk = pair.second
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (myGen == gs.gen && gs.rootOk == null) gs.rootOk = false
+            } finally {
+                if (myGen == gs.gen) gs.probing = false
+            }
+        }
+    }
+
+    // Re-probe whenever the app returns from the root-manager / system settings.
+    val lifecycleOwner = LocalContext.current as? LifecycleOwner
+    val curRootOk = rememberUpdatedState(gs.rootOk)
+    val curModuleOk = rememberUpdatedState(gs.moduleOk)
+    DisposableEffect(lifecycleOwner) {
+        val owner = lifecycleOwner ?: return@DisposableEffect onDispose { }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && (curRootOk.value != true || curModuleOk.value != true)) {
+                recheckState.value(curRootOk.value != true)
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            gs.gen++
+            gs.job?.cancel()
+        }
+    }
+    LaunchedEffect(Unit) { recheckState.value(true) }
 
     when {
-        !rootOk -> GateCard("未获得 Root", "本应用需要 KernelSU/Magisk root 才能与模块通信。")
-        !moduleOk -> GateCard("未检测到 TraeClock 模块", "请先在 KernelSU 管理器中刷入 TraeClock 模块 zip 并重启。")
-        else -> content { }
+        gs.rootOk == null -> GateLoadingCard()
+        gs.rootOk == false -> GateCard(
+            title = "未获得 Root",
+            summary = "本应用需要 KernelSU/Magisk root 才能与模块通信。请确认已在 Root 管理器中授予本应用 Root 权限（若刚被拒绝过，重试时会重新请求授权）。",
+            probing = gs.probing,
+            onRetry = { recheckState.value(true) },
+        )
+        gs.moduleOk != true -> GateCard(
+            title = "未检测到 TraeClock 模块",
+            summary = "请先在 KernelSU 管理器中刷入 TraeClock 模块 zip 并重启。若刚刷入完成，点下方重新检测。",
+            probing = gs.probing,
+            onRetry = { recheckState.value(false) },
+        )
+        else -> content { recheckState.value(false) }
     }
 }
 
 @Composable
-private fun GateCard(title: String, summary: String) {
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        AppCard(
-            modifier = Modifier.fillMaxWidth(),
-        ) {
+private fun gateOuterModifier(): Modifier = Modifier
+        .fillMaxSize()
+        .verticalScroll(rememberScrollState())
+        .padding(
+            start = 12.dp,
+            end = 12.dp,
+            top = LocalPageInsets.current.calculateTopPadding() + 16.dp,
+            bottom = LocalBottomBarSpace.current + 16.dp,
+        )
+
+@Composable
+private fun GateLoadingCard() {
+    Column(modifier = gateOuterModifier()) {
+        AppCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                CircularProgressIndicator()
+                Text("正在检测 Root 与模块…", style = MiuixTheme.textStyles.body2)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GateCard(title: String, summary: String, probing: Boolean = false, onRetry: (() -> Unit)? = null) {
+    Column(modifier = gateOuterModifier()) {
+        AppCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
                 Text(title, style = MiuixTheme.textStyles.title2)
                 Spacer(Modifier.height(6.dp))
                 Text(summary, style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                if (onRetry != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = { onRetry() },
+                        enabled = !probing,
+                        colors = ButtonDefaults.buttonColorsPrimary(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (probing) "检测中…" else "重新检测")
+                    }
+                }
             }
         }
     }
 }
 
-// ── 主页（守护进程状态 + 实时积分，合并自旧概览/看板页）──────────────────────
+// ── 主页（守护进程状态 + 实时积分）──────────────────────────────────────────
 
 @Composable
-fun HomePage() {
+fun HomePage(listState: LazyListState, ui: HomeUiState, appScope: CoroutineScope, notify: (String) -> Unit) {
     StatusGate { _ ->
-        val scope = rememberCoroutineScope()
-        var status by remember { mutableStateOf(DataCache.status) }
-        var snapshot by remember { mutableStateOf(DataCache.credits) }
-        var diffs by remember { mutableStateOf<List<CreditDiffRow>>(emptyList()) }
-        var busy by remember { mutableStateOf(false) }
-        var msg by remember { mutableStateOf("") }
-        var refreshing by remember { mutableStateOf(false) }
-        var expanded by remember { mutableStateOf(setOf<String>()) }
-        // v0.5.47: 近期积分变动卡片展开态（默认折叠，只显示今日合计）
-        var diffExpanded by remember { mutableStateOf(false) }
+        val statusSeq = remember { AtomicInteger(0) }
+        val creditsSeq = remember { AtomicInteger(0) }
+        val diffSeq = remember { AtomicInteger(0) }
 
         fun refreshStatus() {
-            scope.launch {
-                val s = withContext(Dispatchers.IO) { RootCtl.status()?.let { parseStatus(it) } }
-                if (s != null) { DataCache.status = s; status = s }
+            val my = statusSeq.incrementAndGet()
+            appScope.launch {
+                val s = runIoCatching { RootCtl.status()?.let { parseStatus(it) } }.getOrNull()
+                if (my == statusSeq.get() && s != null) {
+                    DataCache.status = s
+                    ui.status = s
+                }
             }
         }
         fun refreshCredits() {
-            scope.launch {
-                refreshing = true
-                val s = withContext(Dispatchers.IO) { RootCtl.credits()?.let { parseCredits(it) } }
-                if (s != null) { DataCache.credits = s; snapshot = s }
-                refreshing = false
+            val my = creditsSeq.incrementAndGet()
+            ui.refreshing = true
+            appScope.launch {
+                try {
+                    val s = runIoCatching { RootCtl.credits()?.let { parseCredits(it) } }.getOrNull()
+                    if (my == creditsSeq.get() && s != null) {
+                        DataCache.credits = s
+                        ui.snapshot = s
+                    }
+                } finally {
+                    if (my == creditsSeq.get()) ui.refreshing = false
+                }
             }
         }
         fun refreshDiffs() {
-            scope.launch {
-                val d = withContext(Dispatchers.IO) { RootCtl.creditDiffs().map { parseCreditDiff(it) } }
-                diffs = d
+            val my = diffSeq.incrementAndGet()
+            appScope.launch {
+                val d = runIoCatching { RootCtl.creditDiffs().map { parseCreditDiff(it) } }.getOrNull()
+                if (my == diffSeq.get() && d != null) ui.diffs = d
             }
         }
-        LaunchedEffect(Unit) { refreshStatus(); refreshCredits(); refreshDiffs() }
-        // real-time dashboard: auto refresh every 60s while page stays open
-        LaunchedEffect(Unit) {
-            while (true) {
-                kotlinx.coroutines.delay(60_000)
-                if (!refreshing) {
-                    val s = withContext(Dispatchers.IO) { RootCtl.credits()?.let { parseCredits(it) } }
-                    if (s != null) { DataCache.credits = s; snapshot = s }
+        fun triggerRunNow() {
+            if (ui.busy) return
+            ui.busy = true
+            appScope.launch {
+                try {
+                    val r = runIoCatching { RootCtl.runNow(null) }.getOrNull()
+                    if (r != null && r.code == 0) {
+                        notify("已触发全部签到，结果见日志页")
+                        refreshStatus()
+                        refreshCredits()
+                        refreshDiffs()
+                    } else {
+                        notify("触发失败: " + (r?.stdout?.take(120) ?: "网络或 root 异常"))
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    notify("签到触发异常：" + (t.message ?: "未知错误"))
+                } finally {
+                    ui.busy = false
                 }
             }
         }
 
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
+        LaunchedEffect(Unit) {
+            refreshStatus()
+            refreshCredits()
+            refreshDiffs()
+        }
+        // real-time dashboard: auto refresh every 60s while Home page stays active
+        LaunchedEffect(Unit) {
+            while (isActive) {
+                delay(60_000)
+                if (!ui.refreshing) refreshCredits()
+            }
+        }
+
+        LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
             item {
-                val s = status
+                val s = ui.status
                 if (s != null) {
                     // ── two-card dashboard row: daemon state | accounts ──
                     // IntrinsicSize.Min + fillMaxHeight：两卡等高（内容行数不同也不会
@@ -536,11 +1081,11 @@ fun HomePage() {
                                 Text("积分", style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
                                 // 积分数字平滑过渡（刷新后从旧值滚到新值，而不是硬跳）
                                 val animTotal by animateFloatAsState(
-                                    targetValue = snapshot?.total?.toFloat() ?: 0f,
+                                    targetValue = ui.snapshot?.total?.toFloat() ?: 0f,
                                     animationSpec = tween(durationMillis = 650),
                                     label = "creditsTotal",
                                 )
-                                val totalTxt = if (snapshot == null) "…" else "%.0f".format(animTotal)
+                                val totalTxt = if (ui.snapshot == null) "…" else "%.0f".format(animTotal)
                                 Text(
                                     totalTxt,
                                     style = MiuixTheme.textStyles.title2,
@@ -556,27 +1101,13 @@ fun HomePage() {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                            if (msg.isNotEmpty()) {
-                                Text(msg, style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.primary)
-                                Spacer(Modifier.height(8.dp))
-                            }
                             Button(
-                                onClick = {
-                                    busy = true; msg = "签到中…"
-                                    scope.launch {
-                                        val r = withContext(Dispatchers.IO) { RootCtl.runNow(null) }
-                                        busy = false
-                                        msg = if (r.code == 0) "已触发全部签到，结果见日志页" else "触发失败: ${r.stdout.take(120)}"
-                                        refreshStatus()
-                                        // reload the credit-change records after the round settles
-                                        refreshDiffs()
-                                    }
-                                },
-                                enabled = !busy,
+                                onClick = { triggerRunNow() },
+                                enabled = !ui.busy,
                                 colors = ButtonDefaults.buttonColorsPrimary(),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text(if (busy) "签到中…" else "立即签到（全部）")
+                                Text(if (ui.busy) "签到中…" else "立即签到（全部）")
                             }
                         }
                     }
@@ -591,7 +1122,7 @@ fun HomePage() {
 
             // ── 近期积分变动（签到前后对比） ──
             item {
-                val todayDiffs = diffs.filter { it.date == todayStr() }
+                val todayDiffs = ui.diffs.filter { it.date == todayStr() }
                 val todaySum = todayDiffs.mapNotNull { it.delta }.sum()
                 SmallTitle(
                     text = "近期积分变动",
@@ -606,7 +1137,7 @@ fun HomePage() {
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable { diffExpanded = !diffExpanded }
+                                .clickable { ui.diffExpanded = !ui.diffExpanded }
                                 .padding(vertical = 2.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
@@ -620,26 +1151,26 @@ fun HomePage() {
                                     color = if (todaySum >= 0) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.error,
                                 )
                                 Text(
-                                    if (diffExpanded) "收起明细" else "展开明细",
+                                    if (ui.diffExpanded) "收起明细" else "展开明细",
                                     style = MiuixTheme.textStyles.footnote2,
                                     color = MiuixTheme.colorScheme.primary,
                                 )
                             }
                         }
                         AnimatedVisibility(
-                            visible = diffExpanded,
+                            visible = ui.diffExpanded,
                             enter = fadeIn(tween(200)) + expandVertically(tween(240)),
                             exit = fadeOut(tween(140)) + shrinkVertically(tween(200)),
                         ) {
                             Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (diffs.isEmpty()) {
+                                if (ui.diffs.isEmpty()) {
                                     Text(
                                         "暂无记录。每轮签到前后各读取一次积分并对比，变动会显示在这里。",
                                         style = MiuixTheme.textStyles.body2,
                                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                     )
                                 } else {
-                                    diffs.take(20).forEach { d ->
+                                    ui.diffs.take(20).forEach { d ->
                                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                             Column(Modifier.weight(1f)) {
                                                 Text(
@@ -683,7 +1214,7 @@ fun HomePage() {
 
             // ── 实时积分 ──
             item {
-                val snap = snapshot
+                val snap = ui.snapshot
                 if (snap == null) {
                     SmallTitle(
                         text = "积分",
@@ -764,12 +1295,12 @@ fun HomePage() {
                                         Spacer(Modifier.height(8.dp))
                                         val key = "${r.app}:${r.userId}"
                                         TextButton(
-                                            text = if (key in expanded) "收起明细" else "包明细（${r.packs.size}）",
+                                            text = if (key in ui.expandedPacks) "收起明细" else "包明细（${r.packs.size}）",
                                             onClick = {
-                                                expanded = if (key in expanded) expanded - key else expanded + key
+                                                ui.expandedPacks = if (key in ui.expandedPacks) ui.expandedPacks - key else ui.expandedPacks + key
                                             },
                                         )
-                                        AnimatedVisibility(visible = key in expanded) {
+                                        AnimatedVisibility(visible = key in ui.expandedPacks) {
                                             Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 r.packs.forEach { p ->
                                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -800,8 +1331,8 @@ fun HomePage() {
                     }
                     Spacer(Modifier.height(12.dp))
                     TextButton(
-                        text = if (refreshing) "刷新中…" else "手动刷新积分",
-                        enabled = !refreshing,
+                        text = if (ui.refreshing) "刷新中…" else "手动刷新积分",
+                        enabled = !ui.refreshing,
                         onClick = { refreshCredits() },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -814,206 +1345,64 @@ fun HomePage() {
 // ── 账号 ─────────────────────────────────────────────────────────────────────
 
 @Composable
-fun AccountsPage(showAddSheet: Boolean, onShowAddSheetChange: (Boolean) -> Unit) {
+fun AccountsPage(
+    listState: LazyListState,
+    filter: String?,
+    onFilterChange: (String?) -> Unit,
+    accountRefreshTick: Int,
+    appScope: CoroutineScope,
+    notify: (String) -> Unit,
+) {
     StatusGate { _ ->
-        val scope = rememberCoroutineScope()
         var accounts by remember { mutableStateOf(DataCache.accounts) }
-        var filter by remember { mutableStateOf<String?>(null) }
-        // login flow state (moved from the removed 登录 tab)
-        var activeFlow by remember { mutableStateOf<String?>(null) }
-        var result by remember { mutableStateOf("") }
-        var traeUrl by remember { mutableStateOf<String?>(null) }
-        var wbState by remember { mutableStateOf<String?>(null) }
-        var wbUrl by remember { mutableStateOf<String?>(null) }
-        var wbPollJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-        // 浏览器授权（Trae）：应用自己监听 127.0.0.1:17388 接回调
-        var catcher by remember { mutableStateOf<TraeLoginCatcher?>(null) }
-        androidx.compose.runtime.DisposableEffect(Unit) {
-            onDispose { catcher?.stop(); wbPollJob?.cancel() }
-        }
-        fun refresh() = scope.launch {
-            withContext(Dispatchers.IO) {
-                accounts = RootCtl.accounts(filter).map { parseAccount(it) }.also { DataCache.accounts = it }
+        var loaded by remember { mutableStateOf(false) }
+        var busyKeys by remember { mutableStateOf(setOf<String>()) }
+        var pendingEnabled by remember { mutableStateOf(mapOf<String, Boolean>()) }
+        var pendingDelete by remember { mutableStateOf<AccountRow?>(null) }
+        var lastDelete by remember { mutableStateOf<AccountRow?>(null) }
+        val loadSeq = remember { AtomicInteger(0) }
+        LaunchedEffect(pendingDelete) { if (pendingDelete != null) lastDelete = pendingDelete }
+
+        suspend fun fetchAccounts(f: String?) {
+            val my = loadSeq.incrementAndGet()
+            val list = runIoCatching { RootCtl.accounts(f).map { parseAccount(it) } }.getOrNull()
+            if (my == loadSeq.get() && list != null) {
+                DataCache.accounts = list
+                accounts = list
+                loaded = true
+            } else if (my == loadSeq.get() && list == null) {
+                loaded = true
             }
         }
-        LaunchedEffect(filter) { refresh() }
+        LaunchedEffect(filter, accountRefreshTick) { fetchAccounts(filter) }
 
-        fun closeFlow() {
-            activeFlow = null; traeUrl = null; wbState = null; wbUrl = null
-            wbPollJob?.cancel(); wbPollJob = null
-            catcher?.stop(); catcher = null
-        }
-
-        // 本机 17388 监听收到的回调：换凭证落库并刷新账号列表
-        fun finishTraeLogin(cbUrl: String) {
-            scope.launch {
-                val r = withContext(Dispatchers.IO) { RootCtl.traeCallback(cbUrl) }
-                val j = r.json()
-                result = when {
-                    j?.get("ok")?.asBoolean == true ->
-                        "✅ Trae 登录成功：${j?.get("name")?.asString ?: j?.get("user_id")?.asString}"
-                    else -> "❌ ${j?.get("error")?.asString ?: r.stdout.take(160)}"
+        fun launchAccountAction(key: String, block: suspend () -> Unit) {
+            if (key in busyKeys) return
+            busyKeys = busyKeys + key
+            appScope.launch {
+                try {
+                    block()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    notify("❌ 操作异常：" + (t.message ?: "执行失败"))
+                } finally {
+                    busyKeys = busyKeys - key
                 }
-                catcher?.stop(); catcher = null
-                closeFlow()
-                refresh()
-            }
-        }
-
-        fun openUrlInBrowser(url: String): Boolean = runCatching {
-            val view = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-            view.addCategory(android.content.Intent.CATEGORY_BROWSABLE)
-            view.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            // 走选择器交到浏览器手里：装了 Trae 客户端时 www.trae.cn 的 App Link 会抢走授权页
-            val chooser = android.content.Intent.createChooser(view, "选择浏览器登录")
-            chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            RootCtlAppContextHolder.context.startActivity(chooser)
-        }.isSuccess
-
-        // 浏览器授权（Trae）：起本机 17388 监听 → 系统浏览器打开授权页 →
-        // 浏览器重定向回 127.0.0.1:17388 时由监听接住回调。
-        fun startBrowserFlow() {
-            catcher?.stop()
-            val c = TraeLoginCatcher(
-                onCallback = { cb -> finishTraeLogin(cb) },
-                onError = { msg ->
-                    result = "❌ 本机回调监听失败（端口 17388 被占用？$msg）"
-                    activeFlow = null
-                },
-            )
-            c.start()
-            catcher = c
-            scope.launch {
-                val j = withContext(Dispatchers.IO) { RootCtl.traeLoginUrl() }
-                val u = j?.get("url")?.asString
-                if (u == null) {
-                    c.stop(); catcher = null
-                    result = "❌ 生成授权链接失败"
-                    return@launch
-                }
-                traeUrl = u
-                if (openUrlInBrowser(u)) {
-                    activeFlow = "trae"
-                } else {
-                    c.stop(); catcher = null
-                    result = "❌ 打不开浏览器"
-                }
-            }
-        }
-
-        // 浏览器授权（WorkBuddy）：wb-start 拿 state + auth_url → 系统浏览器打开 →
-        // 应用每 3 秒 wb-poll 一次直到 token 落库（最长 5 分钟）。
-        fun startWbBrowserFlow() {
-            wbPollJob?.cancel(); wbPollJob = null
-            scope.launch {
-                val j = withContext(Dispatchers.IO) { RootCtl.wbStart() }
-                val st = j?.get("state")?.asString
-                val u = j?.get("auth_url")?.asString
-                if (st == null || u == null) {
-                    result = "❌ 获取登录链接失败"
-                    return@launch
-                }
-                wbState = st
-                wbUrl = u
-                if (!openUrlInBrowser(u)) {
-                    result = "❌ 打不开浏览器"
-                    return@launch
-                }
-                activeFlow = "wb"
-                wbPollJob = scope.launch {
-                    repeat(100) {
-                        val r = withContext(Dispatchers.IO) { RootCtl.wbPoll(st) }
-                        val o = r.json()
-                        if (o?.get("pending")?.asBoolean == true) {
-                            kotlinx.coroutines.delay(3000)
-                        } else {
-                            result = if (o?.get("ok")?.asBoolean == true) {
-                                "✅ WorkBuddy 登录成功：" + (o["user_id"]?.asString ?: "")
-                            } else {
-                                "❌ " + r.stdout.take(160)
-                            }
-                            closeFlow()
-                            refresh()
-                            return@launch
-                        }
-                    }
-                    result = "❌ 登录超时（5 分钟内未完成授权），请重试"
-                    closeFlow()
-                }
-            }
-        }
-
-        // 浏览器授权进行中：Trae 等本机 17388 回调；WorkBuddy 轮询 wb-poll。
-        // v0.5.46: GlassDialog 常驻组合（show 切换），保留退出动画；lastFlow 记住标题/文案，
-        // 关闭瞬间不闪文案。不再 if+return 替换整页：底下的账号列表仍可见。
-        var lastFlow by remember { mutableStateOf<String?>(null) }
-        LaunchedEffect(activeFlow) { if (activeFlow != null) lastFlow = activeFlow }
-        val dialogFlow = activeFlow ?: lastFlow
-        val isTraeDialog = dialogFlow == "trae"
-        GlassDialog(
-            show = activeFlow != null,
-            title = if (isTraeDialog || dialogFlow == null) "浏览器授权" else "WorkBuddy 浏览器登录",
-            onDismissRequest = { if (isTraeDialog) catcher?.stop(); catcher = null; closeFlow() },
-            backdrop = LocalAppBackdrop.current,
-        ) {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    if (isTraeDialog) {
-                        "已在浏览器打开 Trae 授权页。登录完成后浏览器会跳回本机，这里随即显示结果。"
-                    } else {
-                        "已在浏览器打开 WorkBuddy 登录页。完成授权后这里会自动显示结果。"
-                    },
-                    style = MiuixTheme.textStyles.body2,
-                    color = MiuixTheme.colorScheme.onSurface,
-                )
-                Text(
-                    if (isTraeDialog) {
-                        "浏览器没自动打开的话，点下面按钮重试；授权页里若提示跳转失败，属正常，回到这里等结果即可。"
-                    } else {
-                        "浏览器没自动打开的话，点下面按钮重试；等待超过 5 分钟会自动结束，重新点登录即可。"
-                    },
-                    style = MiuixTheme.textStyles.footnote2,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                )
-                GlassDialogButton(
-                    onClick = { (if (isTraeDialog) traeUrl else wbUrl)?.let { openUrlInBrowser(it) } },
-                    modifier = Modifier.fillMaxWidth(),
-                    role = GlassDialogButtonRole.Primary,
-                ) { Text("重新打开浏览器") }
-                GlassDialogButton(
-                    onClick = { if (isTraeDialog) catcher?.stop(); catcher = null; closeFlow() },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("取消") }
             }
         }
 
         Box(Modifier.fillMaxSize()) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
-                item {
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
+                item(key = "account_filter_row") {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 4.dp)) {
-                        CharChip("全部", filter == null) { filter = null }
-                        Apps.ALL.forEach { app -> CharChip(Apps.displayName(app), filter == app) { filter = app } }
-                    }
-                    // 登录/导入结果卡片：出现时展开淡入，清除时收起，避免顶部内容瞬间跳动
-                    AnimatedVisibility(
-                        visible = result.isNotEmpty(),
-                        enter = fadeIn(tween(200)) + expandVertically(tween(240)),
-                        exit = fadeOut(tween(140)) + shrinkVertically(tween(200)),
-                    ) {
-                        AppCard(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                        ) {
-                            Column(Modifier.padding(16.dp)) {
-                                Text(result, style = MiuixTheme.textStyles.body2)
-                                Spacer(Modifier.height(6.dp))
-                                TextButton(text = "清除提示", onClick = { result = "" })
-                            }
-                        }
+                        CharChip("全部", filter == null) { onFilterChange(null) }
+                        Apps.ALL.forEach { app -> CharChip(Apps.displayName(app), filter == app) { onFilterChange(app) } }
                     }
                 }
-                items(accounts, key = { it.app + it.userId }) { a ->
+                items(items = accounts, key = { "${it.app}:${it.userId}" }, contentType = { "account" }) { a ->
+                    val aKey = "${a.app}:${a.userId}"
                     AppCard(
-                        // animateItem：新增/删除账号、筛选切换时卡片平滑推移而不是瞬移
                         modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).animateItem(),
                     ) {
                         Column(Modifier.padding(start = 16.dp, bottom = 12.dp, top = 16.dp, end = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1026,13 +1415,24 @@ fun AccountsPage(showAddSheet: Boolean, onShowAddSheetChange: (Boolean) -> Unit)
                                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
-                                // enable/disable switch at the card's top-right corner
                                 Switch(
-                                    checked = a.enabled,
+                                    checked = pendingEnabled[aKey] ?: a.enabled,
+                                    enabled = !pendingEnabled.containsKey(aKey),
                                     onCheckedChange = { checked ->
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) { RootCtl.setEnabled(a.app, a.userId, checked) }
-                                            refresh()
+                                        if (pendingEnabled.containsKey(aKey)) return@Switch
+                                        pendingEnabled = pendingEnabled + (aKey to checked)
+                                        launchAccountAction("enable:$aKey") {
+                                            try {
+                                                val r = runIoCatching { RootCtl.setEnabled(a.app, a.userId, checked) }.getOrNull()
+                                                if (r != null && r.code == 0) {
+                                                    notify(if (checked) "✅ 已启用该账号" else "已停用该账号")
+                                                } else {
+                                                    notify("❌ 切换失败：" + (r?.stdout?.take(100) ?: "网络或 root 异常"))
+                                                }
+                                            } finally {
+                                                pendingEnabled = pendingEnabled - aKey
+                                            }
+                                            fetchAccounts(filter)
                                         }
                                     },
                                 )
@@ -1066,68 +1466,73 @@ fun AccountsPage(showAddSheet: Boolean, onShowAddSheetChange: (Boolean) -> Unit)
                                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (a.app == Apps.TRAE) {
-                                    TextButton(
-                                        text = "刷新 JWT",
-                                        onClick = {
-                                            scope.launch {
-                                                withContext(Dispatchers.IO) { RootCtl.traeRefresh(a.userId) }
-                                                refresh()
-                                            }
-                                        },
-                                    )
-                                } else if (a.app == Apps.WB) {
-                                    TextButton(
-                                        text = "刷新凭证",
-                                        onClick = {
-                                            scope.launch {
-                                                val res = withContext(Dispatchers.IO) { RootCtl.wbRefresh(a.userId) }
-                                                val j = res.json()
-                                                result = if (j?.get("ok")?.asBoolean == true) {
-                                                    "✅ WorkBuddy 凭证已刷新"
-                                                } else {
-                                                    "❌ " + (j?.get("error")?.asString ?: "刷新失败")
-                                                }
-                                                refresh()
-                                            }
-                                        },
-                                    )
-                                }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 TextButton(
-                                    text = if (a.app == Apps.WB && a.needsRelogin) "解除重登标记" else "解除冷却",
+                                    text = if (a.app == Apps.TRAE) "刷新 JWT" else "刷新凭证",
+                                    enabled = ("refresh:$aKey" !in busyKeys),
+                                    modifier = Modifier.weight(1f),
                                     onClick = {
-                                        scope.launch {
-                                            val n = withContext(Dispatchers.IO) { RootCtl.clearCooldown(a.userId) }
-                                            result = when {
-                                                n == null -> "❌ 解除失败"
-                                                n > 0 && a.app == Apps.WB -> "✅ 已解除该账号重登标记（$n 项），可点「刷新凭证」或等下一轮签到探测"
-                                                n > 0 -> "✅ 已解除该账号冷却（$n 条）"
-                                                else -> "该账号当前没有可解除的冷却/重登标记"
+                                        launchAccountAction("refresh:$aKey") {
+                                            if (a.app == Apps.TRAE) {
+                                                val r = runIoCatching { RootCtl.traeRefresh(a.userId) }.getOrNull()
+                                                notify(if (r != null && r.code == 0) "✅ JWT 已刷新" else "❌ 刷新 JWT 失败：" + (r?.stdout?.take(120) ?: "异常"))
+                                            } else {
+                                                val r = runIoCatching { RootCtl.wbRefresh(a.userId) }.getOrNull()
+                                                val j = r?.json()
+                                                if (j.boolField("ok") == true) {
+                                                    notify("✅ WorkBuddy 凭证已刷新")
+                                                } else {
+                                                    notify("❌ " + (j.strField("error") ?: r?.stdout?.take(120) ?: "刷新失败"))
+                                                }
                                             }
-                                            refresh()
+                                            fetchAccounts(filter)
                                         }
                                     },
                                 )
                                 TextButton(
-                                    text = "删除",
+                                    text = if (a.app == Apps.WB && a.needsRelogin) "解除重登标记" else "解除冷却",
+                                    enabled = ("cd:$aKey" !in busyKeys),
+                                    modifier = Modifier.weight(1f),
                                     onClick = {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) { RootCtl.remove(a.app, a.userId) }
-                                            refresh()
+                                        launchAccountAction("cd:$aKey") {
+                                            val n = runIoCatching { RootCtl.clearCooldown(a.userId) }.getOrNull()
+                                            notify(
+                                                when {
+                                                    n == null -> "❌ 解除失败"
+                                                    n > 0 && a.app == Apps.WB -> "✅ 已解除该账号重登标记（$n 项），可点「刷新凭证」或等下一轮签到探测"
+                                                    n > 0 -> "✅ 已解除该账号冷却（$n 条）"
+                                                    else -> "该账号当前没有可解除的冷却/重登标记"
+                                                }
+                                            )
+                                            fetchAccounts(filter)
                                         }
                                     },
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(
+                                    text = if ("delete:$aKey" in busyKeys) "删除中…" else "删除",
+                                    enabled = ("delete:$aKey" !in busyKeys),
+                                    onClick = { pendingDelete = a },
+                                    colors = ButtonDefaults.textButtonColors(
+                                        color = MiuixTheme.colorScheme.errorContainer,
+                                        textColor = MiuixTheme.colorScheme.onErrorContainer,
+                                    ),
                                 )
                             }
                         }
                     }
                 }
-                if (accounts.isEmpty()) item {
-                    AppCard(
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+                if (accounts.isEmpty()) item(key = "account_empty_card") {
+                    AppCard(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            "暂无账号，点右下角 + 添加",
+                            if (loaded) "暂无账号，点右下角 + 添加" else "正在加载账号…",
                             style = MiuixTheme.textStyles.body2,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             modifier = Modifier.padding(16.dp),
@@ -1135,58 +1540,53 @@ fun AccountsPage(showAddSheet: Boolean, onShowAddSheetChange: (Boolean) -> Unit)
                     }
                 }
             }
+        }
 
-            // v0.5.46: 玻璃底部面板。GlassBottomSheet 需要 backdrop 才做背景采样/折射
-            // （原 WindowBottomSheet 是 window 级纯色面板）；行本身也用 GlassCard(onClick)。
-            GlassBottomSheet(
-                show = showAddSheet,
-                title = "添加账号",
-                onDismissRequest = { onShowAddSheetChange(false) },
-                backdrop = LocalAppBackdrop.current,
-            ) { innerPadding ->
-                Column(
-                    Modifier
-                        .padding(innerPadding)
-                        .padding(horizontal = 8.dp)
-                        .padding(bottom = 12.dp),
-                ) {
-                    // v0.5.45: 登录入口只剩「点一下 → 打开系统浏览器」；应用内 WebView、
-                    // 粘贴 JWT、本机导入/自检都从 App 移除（CLI 子命令仍留给命令行用）。
-                    listOf(
-                        Triple("Trae", "用浏览器登录（授权完成后自动返回）") { startBrowserFlow() },
-                        Triple("WorkBuddy", "用浏览器登录（授权完成后自动返回）") { startWbBrowserFlow() },
-                    ).forEach { (label, hint, action) ->
-                        GlassCard(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
-                            insideMargin = PaddingValues(0.dp),
-                            onClick = {
-                                onShowAddSheetChange(false)
-                                action()
-                            },
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column {
-                                    Text(label, style = MiuixTheme.textStyles.body1, fontWeight = FontWeight.Bold)
-                                    Text(
-                                        hint,
-                                        style = MiuixTheme.textStyles.footnote2,
-                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                    )
+        val delTarget = pendingDelete ?: lastDelete
+        GlassDialog(
+            show = pendingDelete != null,
+            title = "删除账号",
+            onDismissRequest = { pendingDelete = null },
+            backdrop = LocalAppBackdrop.current,
+        ) {
+            val dName = delTarget?.name?.ifEmpty { delTarget.userId } ?: ""
+            val dApp = delTarget?.let { Apps.displayName(it.app) } ?: ""
+            val dKey = delTarget?.let { "delete:${it.app}:${it.userId}" } ?: ""
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "确定删除账号「$dName」（$dApp）吗？\n\n只会从本模块移除该账号配置，不会注销平台账号；删除后如需恢复必须重新登录添加。",
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    GlassDialogButton(
+                        onClick = { pendingDelete = null },
+                        modifier = Modifier.weight(1f),
+                        role = GlassDialogButtonRole.Normal,
+                    ) { Text("取消", style = MiuixTheme.textStyles.button) }
+                    GlassDialogButton(
+                        onClick = {
+                            val target = pendingDelete ?: return@GlassDialogButton
+                            val delKey = "delete:${target.app}:${target.userId}"
+                            if (delKey in busyKeys) return@GlassDialogButton
+                            pendingDelete = null
+                            launchAccountAction(delKey) {
+                                val r = runIoCatching { RootCtl.remove(target.app, target.userId) }.getOrNull()
+                                if (r != null && r.code == 0) {
+                                    notify("✅ 已删除账号：" + target.name.ifEmpty { target.userId })
+                                } else {
+                                    notify("❌ 删除失败：" + (r?.stdout?.take(120) ?: "网络或 root 异常"))
                                 }
-                                Text("添加 ›", style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                                fetchAccounts(filter)
                             }
-                        }
-                    }
+                        },
+                        modifier = Modifier.weight(1f),
+                        role = GlassDialogButtonRole.Destructive,
+                        enabled = delTarget != null && (dKey !in busyKeys),
+                    ) { Text("删除", style = MiuixTheme.textStyles.button) }
                 }
             }
         }
-
-
-
     }
 }
 
@@ -1236,270 +1636,6 @@ private fun formatLogLine(raw: String): String {
 }
 
 @Composable
-fun LogPage(refreshTick: Int = 0) {
-    StatusGate { _ ->
-        val scope = rememberCoroutineScope()
-        var lines by remember { mutableStateOf<List<String>>(emptyList()) }
-        var showCleanDialog by remember { mutableStateOf(false) }
-        var cleaning by remember { mutableStateOf(false) }
-        var cleanResult by remember { mutableStateOf("") }
-        LaunchedEffect(Unit) {
-            withContext(Dispatchers.IO) { lines = RootCtl.log(300) }
-        }
-        // v0.5.46: 根级 Glass FAB 点刷新只递增 tick
-        LaunchedEffect(refreshTick) { if (refreshTick > 0) { withContext(Dispatchers.IO) { lines = RootCtl.log(300) } } }
-        Box(Modifier.fillMaxSize()) {
-            // 日志整块包进一张卡片：纯黑底上日志区要有可见背景（与其余页面卡片一致）。
-            // 外层留出顶栏/底栏安全区，卡片填满剩余内容区，列表在卡片内滚动。
-            AppCard(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(
-                        start = 12.dp,
-                        end = 12.dp,
-                        top = LocalPageInsets.current.calculateTopPadding() + 8.dp,
-                        bottom = LocalBottomBarSpace.current + 8.dp,
-                    ),
-            ) {
-                LazyColumn(
-                    Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 14.dp),
-                ) {
-                    items(lines.reversed()) { raw ->
-                        // render "[ts] line": extract the ts field from the NDJSON event
-                        // color pinned to theme onSurface (default Text uses onPrimary,
-                        // invisible on the theme background in dark mode — user complaint)
-                        val line = formatLogLine(raw)
-                        Text(
-                            line,
-                            style = MiuixTheme.textStyles.footnote2,
-                            fontFamily = FontFamily.Monospace,
-                            color = MiuixTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(vertical = 1.dp).animateItem(),
-                        )
-                    }
-                    if (lines.isEmpty()) item {
-                        Text(
-                            "暂无日志（等待守护进程执行签到）",
-                            style = MiuixTheme.textStyles.body2,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        )
-                    }
-                    // 清理日志入口：卡片底部一行按钮 + 上次清理结果回显
-                    item {
-                        Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
-                            if (cleanResult.isNotEmpty()) {
-                                Text(
-                                    cleanResult,
-                                    style = MiuixTheme.textStyles.footnote2,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                    modifier = Modifier.padding(bottom = 4.dp),
-                                )
-                            }
-                            TextButton(
-                                text = if (cleaning) "清理中…" else "清理一周前的日志",
-                                enabled = !cleaning,
-                                onClick = { showCleanDialog = true },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 清理确认对话框（v0.5.46: 常驻 GlassDialog，show 切换保留退场动画）
-            GlassDialog(
-                show = showCleanDialog,
-                title = "清理日志",
-                onDismissRequest = { showCleanDialog = false },
-                backdrop = LocalAppBackdrop.current,
-            ) {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "将删除 7 天前的签到日志与事件记录，最近 7 天的日志保留。此操作不可撤销。",
-                        style = MiuixTheme.textStyles.body2,
-                        color = MiuixTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(bottom = 4.dp),
-                    )
-                    GlassDialogButton(
-                        onClick = {
-                            showCleanDialog = false
-                            cleaning = true
-                            scope.launch {
-                                val r = withContext(Dispatchers.IO) { RootCtl.cleanLogs(7) }
-                                cleaning = false
-                                cleanResult = if (r != null) {
-                                    "✅ 已清理：删除 ${r.first} 个过期日志文件，保留 ${r.second} 行近期日志"
-                                } else {
-                                    "❌ 清理失败，请重试"
-                                }
-                                withContext(Dispatchers.IO) { lines = RootCtl.log(300) }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        role = GlassDialogButtonRole.Primary,
-                    ) { Text("确认清理") }
-                    GlassDialogButton(
-                        onClick = { showCleanDialog = false },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("取消") }
-                }
-            }
-
-        }
-    }
-}
-
-// ── 设置 ─────────────────────────────────────────────────────────────────────
-
-@Composable
-fun SettingsPage(onOpenAbout: () -> Unit = {}) {
-    StatusGate { _ ->
-        val scope = rememberCoroutineScope()
-        var status by remember { mutableStateOf<StatusView?>(null) }
-        var saved by remember { mutableStateOf("") }
-        var jitter by remember(status) { mutableStateOf(status?.jitter ?: true) }
-        var flavor by remember(status) { mutableStateOf(status?.platformFlavor ?: "windows") }
-        var startH by remember(status) { mutableIntStateOf((status?.windowStart ?: 480) / 60) }
-        var startM by remember(status) { mutableIntStateOf((status?.windowStart ?: 480) % 60) }
-        var endH by remember(status) { mutableIntStateOf((status?.windowEnd ?: 600) / 60) }
-        var endM by remember(status) { mutableIntStateOf((status?.windowEnd ?: 600) % 60) }
-        var gap by remember(status) { mutableStateOf((status?.accountGap ?: 3).toString()) }
-        var showStartPicker by remember { mutableStateOf(false) }
-        var showEndPicker by remember { mutableStateOf(false) }
-
-        LaunchedEffect(Unit) {
-            withContext(Dispatchers.IO) { status = RootCtl.status()?.let { parseStatus(it) } }
-        }
-
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
-            item {
-                SmallTitle(
-                    text = "签到调度",
-                    modifier = Modifier.padding(start = 16.dp),
-                )
-                AppCard(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                ) {
-                    Column {
-                        // compact display rows; tapping opens a WindowDialog with pickers
-                        TimeDisplayRow(
-                            label = "开始",
-                            hour = startH, minute = startM,
-                            onClick = { showStartPicker = true },
-                        )
-                        TimeDisplayRow(
-                            label = "结束",
-                            hour = endH, minute = endM,
-                            onClick = { showEndPicker = true },
-                        )
-                        SwitchPreference(
-                            title = "随机抖动",
-                            summary = "在窗口内按天确定性选点，三应用选点互不相同（防风控）",
-                            checked = jitter,
-                            onCheckedChange = { jitter = it },
-                        )
-                        BasicRow("账号间隔（秒）", "同应用多账号串行等待")
-                        GlassTextField(value = gap, onValueChange = { gap = it.filter { c -> c.isDigit() } }, label = "秒", modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp))
-                    }
-                }
-                SmallTitle(
-                    text = "平台指纹",
-                    modifier = Modifier.padding(start = 16.dp),
-                )
-                AppCard(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                ) {
-                    Column {
-                        val flavorItems = listOf("windows", "android")
-                        val flavorIdx = flavorItems.indexOf(flavor).coerceAtLeast(0)
-                        GlassDropdownPreference(
-                            items = flavorItems,
-                            selectedIndex = flavorIdx,
-                            title = "指纹模式",
-                            summary = "windows = 与桌面版请求头完全一致（默认，新 JWT 校验设备指纹时最稳）；android = 实验逃生通道",
-                            onSelectedIndexChange = { flavor = flavorItems[it] },
-                            backdrop = LocalAppBackdrop.current,
-                        )
-                    }
-                }
-                AppCard(
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(Modifier.padding(horizontal = 4.dp, vertical = 12.dp)) {
-                        Button(
-                            onClick = {
-                                val startMin = (startH * 60 + startM).coerceIn(0, 24 * 60)
-                                val endMinRaw = endH * 60 + endM
-                                // end must be > start; nudge to start+30min when violated
-                                val endMin = if (endMinRaw > startMin) endMinRaw.coerceAtMost(24 * 60) else (startMin + 30).coerceAtMost(24 * 60)
-                                val patch = """{"window_start_min":$startMin,"window_end_min":$endMin,""" +
-                                    """"account_gap_secs":${gap.toIntOrNull() ?: 3},"jitter":$jitter,"platform_flavor":"$flavor"}"""
-                                scope.launch {
-                                    val r = withContext(Dispatchers.IO) { RootCtl.setConfig(patch) }
-                                    saved = if (r.code == 0) "已保存" else "保存失败: ${r.stdout.take(120)}"
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColorsPrimary(),
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                        ) {
-                            Text("保存设置")
-                        }
-                        if (saved.isNotEmpty()) {
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                saved,
-                                style = MiuixTheme.textStyles.body2,
-                                color = MiuixTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 12.dp),
-                            )
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "说明：windows 指纹 = 默认（与桌面版请求头完全一致；新登录 JWT 校验设备指纹时最稳）。" +
-                                "android 指纹仅作为实验逃生通道，若服务端拒绝请切回 windows。",
-                            style = MiuixTheme.textStyles.footnote1,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                        )
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-                SmallTitle(
-                    text = "其他",
-                    modifier = Modifier.padding(start = 16.dp),
-                )
-                AppCard(
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    ArrowPreference(
-                        title = "关于 TraeClock",
-                        summary = "版本、开源许可与上游贡献",
-                        onClick = onOpenAbout,
-                    )
-                }
-            }
-        }
-
-        // time picker dialogs (rollers live here, not inline on the page)
-        TimePickerDialog(
-            show = showStartPicker,
-            title = "签到开始时间",
-            hour = startH, minute = startM,
-            onConfirm = { h, m -> startH = h; startM = m; showStartPicker = false },
-            onDismiss = { showStartPicker = false },
-        )
-        TimePickerDialog(
-            show = showEndPicker,
-            title = "签到结束时间",
-            hour = endH, minute = endM,
-            onConfirm = { h, m -> endH = h; endM = m; showEndPicker = false },
-            onDismiss = { showEndPicker = false },
-        )
-    }
-}
-
-@Composable
 private fun BasicRow(title: String, summary: String) {
     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
         Text(title, style = MiuixTheme.textStyles.body1)
@@ -1533,6 +1669,389 @@ private fun TimeDisplayRow(
     }
 }
 
+// ── 日志 ─────────────────────────────────────────────────────────────────────
+
+@Composable
+fun LogPage(
+    listState: LazyListState,
+    holder: LogUiHolder,
+    appScope: CoroutineScope,
+    notify: (String) -> Unit,
+    refreshTick: Int,
+) {
+    StatusGate { _ ->
+        val logReq = remember { AtomicInteger(0) }
+        var showCleanDialog by remember { mutableStateOf(false) }
+
+        suspend fun loadLogs() {
+            val my = logReq.incrementAndGet()
+            val raw = runIoCatching { RootCtl.logOrNull(300) }.getOrNull()
+            if (my != logReq.get()) return
+            if (raw != null) {
+                val counts = HashMap<String, Int>()
+                val list = ArrayList<LogLineItem>(raw.size)
+                for (line in raw.asReversed()) {
+                    val occ = (counts[line] ?: 0) + 1
+                    counts[line] = occ
+                    list.add(LogLineItem(key = "$occ|$line", text = formatLogLine(line)))
+                }
+                holder.items = list
+                holder.loaded = true
+                holder.loadFailed = false
+            } else {
+                val hadLoaded = holder.loaded
+                holder.loadFailed = true
+                if (hadLoaded) notify("❌ 日志读取失败（保留上次内容）")
+            }
+        }
+
+        LaunchedEffect(Unit) { loadLogs() }
+        LaunchedEffect(refreshTick) { if (refreshTick > 0) loadLogs() }
+
+        Box(Modifier.fillMaxSize()) {
+            AppCard(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = LocalPageInsets.current.calculateTopPadding() + 8.dp,
+                        bottom = LocalBottomBarSpace.current + 8.dp,
+                    ),
+            ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 14.dp),
+                ) {
+                    item(key = "log_clean_row", contentType = "header") {
+                        TextButton(
+                            text = if (holder.cleaning) "清理中…" else "清理一周前的日志",
+                            enabled = !holder.cleaning,
+                            onClick = { showCleanDialog = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (!holder.loaded && holder.loadFailed) {
+                        item(key = "log_error_row", contentType = "state") {
+                            Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("日志加载失败，请检查 Root / 模块状态", style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.error)
+                                Spacer(Modifier.height(8.dp))
+                                TextButton(text = "重试", onClick = { appScope.launch { loadLogs() } })
+                            }
+                        }
+                    } else if (!holder.loaded) {
+                        item(key = "log_loading_row", contentType = "state") {
+                            Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                CircularProgressIndicator()
+                                Text("正在加载日志…", style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                            }
+                        }
+                    } else if (holder.items.isEmpty()) {
+                        item(key = "log_empty_row", contentType = "state") {
+                            Text(
+                                if (holder.loadFailed) "刷新失败，暂无日志内容" else "暂无日志（等待守护进程执行签到）",
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                        }
+                    }
+                    items(items = holder.items, key = { it.key }, contentType = { "logLine" }) { row ->
+                        Text(
+                            row.text,
+                            style = MiuixTheme.textStyles.footnote2,
+                            fontFamily = FontFamily.Monospace,
+                            color = MiuixTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(vertical = 1.dp).animateItem(),
+                        )
+                    }
+                }
+            }
+
+            GlassDialog(
+                show = showCleanDialog,
+                title = "清理日志",
+                onDismissRequest = { showCleanDialog = false },
+                backdrop = LocalAppBackdrop.current,
+            ) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        "将删除 7 天前的签到日志与事件记录，最近 7 天的日志保留。此操作不可撤销。",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurface,
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        GlassDialogButton(
+                            onClick = { showCleanDialog = false },
+                            modifier = Modifier.weight(1f),
+                            role = GlassDialogButtonRole.Normal,
+                        ) { Text("取消", style = MiuixTheme.textStyles.button) }
+                        GlassDialogButton(
+                            onClick = {
+                                if (holder.cleaning) return@GlassDialogButton
+                                holder.cleaning = true
+                                showCleanDialog = false
+                                appScope.launch {
+                                    try {
+                                        val r = runIoCatching { RootCtl.cleanLogs(7) }.getOrNull()
+                                        if (r != null) {
+                                            notify("✅ 已清理：删除 " + r.first + " 个过期日志文件，保留 " + r.second + " 行近期日志")
+                                            loadLogs()
+                                        } else {
+                                            notify("❌ 清理失败，请重试")
+                                        }
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        notify("❌ 清理异常：" + (t.message ?: "未知错误"))
+                                    } finally {
+                                        holder.cleaning = false
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            role = GlassDialogButtonRole.Destructive,
+                            enabled = !holder.cleaning,
+                        ) { Text(if (holder.cleaning) "清理中…" else "确认清理", style = MiuixTheme.textStyles.button) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── 设置 ─────────────────────────────────────────────────────────────────────
+
+@Composable
+fun SettingsPage(
+    listState: LazyListState,
+    holder: SettingsUiHolder,
+    appScope: CoroutineScope,
+    notify: (String) -> Unit,
+    onOpenAbout: () -> Unit,
+) {
+    var showStartPicker by remember { mutableStateOf(false) }
+    var showEndPicker by remember { mutableStateOf(false) }
+
+    StatusGate { _ ->
+        suspend fun fetchStatus(): Boolean {
+            val s = runIoCatching { RootCtl.status()?.let { parseStatus(it) } }.getOrNull()
+            if (s != null) {
+                DataCache.status = s
+                holder.status = s
+                val base = SettingsDraft.fromStatus(s)
+                holder.baseline = base
+                if (holder.draft == null) holder.draft = base
+                holder.loaded = true
+                holder.loadFailed = false
+            } else {
+                holder.loadFailed = true
+            }
+            return s != null
+        }
+        LaunchedEffect(Unit) { if (!holder.loaded) fetchStatus() }
+
+        val curDraft = holder.draft
+        if (!holder.loaded || curDraft == null) {
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
+                item(key = "settings_load_state") {
+                    AppCard(modifier = Modifier.fillMaxWidth()) {
+                        if (holder.loadFailed || holder.loaded) {
+                            Column(Modifier.padding(16.dp)) {
+                                Text("读取配置失败，请检查 Root 与模块状态", style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.error)
+                                Spacer(Modifier.height(8.dp))
+                                TextButton(text = "重试", onClick = { appScope.launch { fetchStatus() } })
+                            }
+                        } else {
+                            Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                CircularProgressIndicator()
+                                Text("正在加载设置…", style = MiuixTheme.textStyles.body2)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            val draft = curDraft
+            val gapValid = draft.gap.toLongOrNull()?.let { it >= 0L } == true
+            val timeValid = (draft.endH * 60 + draft.endM) > (draft.startH * 60 + draft.startM)
+
+            fun updateDraft(next: SettingsDraft) {
+                holder.draft = next
+                holder.saveError = null
+            }
+            fun saveConfig() {
+                val cur = holder.draft ?: return
+                val gapSecs = cur.gap.toLongOrNull()
+                if (holder.saving || gapSecs == null || gapSecs < 0L || (cur.endH * 60 + cur.endM) <= (cur.startH * 60 + cur.startM)) return
+                holder.saving = true
+                holder.saveError = null
+                val startMin = cur.startH * 60 + cur.startM
+                val endMin = cur.endH * 60 + cur.endM
+                val patch = """{"window_start_min":$startMin,"window_end_min":$endMin,""" +
+                    """"account_gap_secs":$gapSecs,"jitter":${cur.jitter},"platform_flavor":"${cur.flavor}"}"""
+                appScope.launch {
+                    try {
+                        val r = runIoCatching { RootCtl.setConfig(patch) }.getOrNull()
+                        if (r != null && r.code == 0) {
+                            val s = runIoCatching { RootCtl.status()?.let { parseStatus(it) } }.getOrNull()
+                            if (s != null) {
+                                DataCache.status = s
+                                holder.status = s
+                                holder.baseline = SettingsDraft.fromStatus(s)
+                                if (holder.draft == cur) holder.draft = holder.baseline
+                            } else if (holder.draft == cur) {
+                                holder.baseline = cur
+                            }
+                            holder.saveError = null
+                            notify("✅ 设置已保存")
+                        } else {
+                            val err = "保存失败: " + (r?.stdout?.take(120) ?: "网络或 root 异常")
+                            holder.saveError = err
+                            notify("❌ " + err)
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        val err = "保存异常: " + (t.message ?: "未知错误")
+                        holder.saveError = err
+                        notify("❌ " + err)
+                    } finally {
+                        holder.saving = false
+                    }
+                }
+            }
+
+        LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
+            item {
+                SmallTitle(
+                    text = "签到调度",
+                    modifier = Modifier.padding(start = 16.dp),
+                )
+                AppCard(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                ) {
+                    Column {
+                        // compact display rows; tapping opens a WindowDialog with pickers
+                        TimeDisplayRow(
+                            label = "开始",
+                            hour = draft.startH, minute = draft.startM,
+                            onClick = { showStartPicker = true },
+                        )
+                        TimeDisplayRow(
+                            label = "结束",
+                            hour = draft.endH, minute = draft.endM,
+                            onClick = { showEndPicker = true },
+                        )
+                        if (!timeValid) {
+                                Text("结束时间必须晚于开始时间", style = MiuixTheme.textStyles.footnote2, color = MiuixTheme.colorScheme.error, modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp))
+                        }
+                        SwitchPreference(
+                            title = "随机抖动",
+                            summary = "在窗口内按天确定性选点，三应用选点互不相同（防风控）",
+                            checked = draft.jitter,
+                            onCheckedChange = { updateDraft(draft.copy(jitter = it)) },
+                        )
+                        BasicRow("账号间隔（秒）", "同应用多账号串行等待")
+                        GlassTextField(value = draft.gap, onValueChange = { updateDraft(draft.copy(gap = it.filter { c -> c.isDigit() })) }, label = "秒", modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp))
+                        if (!gapValid) {
+                            Text("请输入不小于 0 的整数秒数", style = MiuixTheme.textStyles.footnote2, color = MiuixTheme.colorScheme.error, modifier = Modifier.padding(start = 16.dp, bottom = 4.dp))
+                        }
+                    }
+                }
+                SmallTitle(
+                    text = "平台指纹",
+                    modifier = Modifier.padding(start = 16.dp),
+                )
+                AppCard(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                ) {
+                    Column {
+                        val flavorItems = listOf("windows", "android")
+                        val flavorIdx = flavorItems.indexOf(draft.flavor).coerceAtLeast(0)
+                        GlassDropdownPreference(
+                            items = flavorItems,
+                            selectedIndex = flavorIdx,
+                            title = "指纹模式",
+                            summary = "windows = 与桌面版请求头完全一致（默认，新 JWT 校验设备指纹时最稳）；android = 实验逃生通道",
+                            onSelectedIndexChange = { updateDraft(draft.copy(flavor = flavorItems[it])) },
+                            backdrop = LocalAppBackdrop.current,
+                        )
+                    }
+                }
+                AppCard(
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(horizontal = 4.dp, vertical = 12.dp)) {
+                        Button(
+                            onClick = { saveConfig() },
+                            enabled = !holder.saving && gapValid && timeValid,
+                            colors = ButtonDefaults.buttonColorsPrimary(),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        ) {
+                            Text(if (holder.saving) "保存中…" else "保存设置")
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            when {
+                                holder.saveError != null -> holder.saveError!!
+                                draft != holder.baseline -> "有未保存的更改"
+                                else -> "已保存"
+                            },
+                            style = MiuixTheme.textStyles.body2,
+                            color = when {
+                                holder.saveError != null -> MiuixTheme.colorScheme.error
+                                draft != holder.baseline -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                else -> MiuixTheme.colorScheme.primary
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "说明：windows 指纹 = 默认（与桌面版请求头完全一致；新登录 JWT 校验设备指纹时最稳）。" +
+                                "android 指纹仅作为实验逃生通道，若服务端拒绝请切回 windows。",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                SmallTitle(
+                    text = "其他",
+                    modifier = Modifier.padding(start = 16.dp),
+                )
+                AppCard(
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    ArrowPreference(
+                        title = "关于 TraeClock",
+                        summary = "版本、开源许可与上游贡献",
+                        onClick = onOpenAbout,
+                    )
+                }
+            }
+        }
+
+            TimePickerDialog(
+                show = showStartPicker,
+                title = "签到开始时间",
+                hour = draft.startH, minute = draft.startM,
+                onConfirm = { h, m -> holder.draft?.let { cur -> updateDraft(cur.copy(startH = h, startM = m)) }; showStartPicker = false },
+                onDismiss = { showStartPicker = false },
+            )
+            TimePickerDialog(
+                show = showEndPicker,
+                title = "签到结束时间",
+                hour = draft.endH, minute = draft.endM,
+                onConfirm = { h, m -> holder.draft?.let { cur -> updateDraft(cur.copy(endH = h, endM = m)) }; showEndPicker = false },
+                onDismiss = { showEndPicker = false },
+            )
+        }
+    }
+}
+
 /** WindowDialog with hour/minute NumberPickers and a confirm button. */
 @Composable
 private fun TimePickerDialog(
@@ -1543,15 +2062,21 @@ private fun TimePickerDialog(
     onConfirm: (Int, Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var h by remember(show) { mutableIntStateOf(hour) }
-    var m by remember(show) { mutableIntStateOf(minute) }
+    var h by remember { mutableIntStateOf(hour) }
+    var m by remember { mutableIntStateOf(minute) }
+    LaunchedEffect(show) {
+        if (show) {
+            h = hour
+            m = minute
+        }
+    }
     GlassDialog(
         show = show,
         title = title,
         onDismissRequest = onDismiss,
         backdrop = LocalAppBackdrop.current,
     ) {
-        Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+        Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1575,12 +2100,19 @@ private fun TimePickerDialog(
                     modifier = Modifier.weight(1f),
                 )
             }
-            Spacer(Modifier.height(8.dp))
-            GlassDialogButton(
-                onClick = { onConfirm(h, m) },
-                modifier = Modifier.fillMaxWidth(),
-                role = GlassDialogButtonRole.Primary,
-            ) { Text("确定") }
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                GlassDialogButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                    role = GlassDialogButtonRole.Normal,
+                ) { Text("取消", style = MiuixTheme.textStyles.button) }
+                GlassDialogButton(
+                    onClick = { onConfirm(h, m) },
+                    modifier = Modifier.weight(1f),
+                    role = GlassDialogButtonRole.Primary,
+                ) { Text("确定", style = MiuixTheme.textStyles.button) }
+            }
         }
     }
 }

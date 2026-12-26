@@ -4,6 +4,25 @@ import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.topjohnwu.superuser.Shell
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * Run blocking CLI / Gson work on Dispatchers.IO. Rethrows CancellationException
+ * (so coroutine cancellation is never swallowed by runCatching); all other
+ * Throwable instances are captured in Result.failure instead of crashing scope.launch.
+ */
+suspend fun <T> runIoCatching(block: () -> T): Result<T> =
+    withContext(Dispatchers.IO) {
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
 
 /** One CLI invocation result. */
 data class CtlResult(val code: Int, val stdout: String) {
@@ -29,23 +48,32 @@ object RootCtl {
         )
     }
 
-    /** Cached module state — StatusGate re-ran root probes on every tab switch
-     *  (each probe forks a su shell ≈0.5–2s, the reported "巨慢"). Cache for the
-     *  process lifetime; module install state can't change without a reboot. */
-    @Volatile var cachedRoot: Boolean? = null
-        private set
-    @Volatile var cachedModule: Boolean? = null
-        private set
-
-    fun isRootAvailable(): Boolean =
-        cachedRoot ?: runCatching { Shell.getShell().isRoot }.getOrDefault(false).also { cachedRoot = it }
-
     private fun ctlPath(): String = "/data/adb/modules/traeclock/bin/traeclockctl"
 
-    fun isModuleInstalled(): Boolean =
-        cachedModule ?: runCatching {
-            Shell.cmd("test -x ${ctlPath()} && echo yes").exec().out.joinToString("").contains("yes")
-        }.getOrDefault(false).also { cachedModule = it }
+    /**
+     * Suspend-safe root + module probe (dispatches to Dispatchers.IO internally;
+     * Shell.getShell() blocks while creating/requesting the main shell, so it must
+     * never be called synchronously during composition on the main thread).
+     * When [forceRootReacquire] is true and a non-root main shell is cached, close it
+     * first: closing sets its status to UNKNOWN, so libsu's MainShell.getCached()
+     * drops it and Shell.getShell() builds a fresh shell (re-checking root grant).
+     */
+    suspend fun probeAccess(forceRootReacquire: Boolean = false): Pair<Boolean, Boolean> =
+        withContext(Dispatchers.IO) {
+            if (forceRootReacquire) {
+                runCatching {
+                    val cached = Shell.getCachedShell()
+                    if (cached != null && !cached.isRoot) cached.close()
+                }
+            }
+            val rootOk = runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+            if (!rootOk) return@withContext (false to false)
+            val moduleOk = runCatching {
+                Shell.cmd("test -x ${ctlPath()} && echo yes").exec()
+                    .out.joinToString("").contains("yes")
+            }.getOrDefault(false)
+            rootOk to moduleOk
+        }
 
     fun call(vararg args: String): CtlResult {
         val quoted = args.joinToString(" ") { "'${it.replace("'", "'\\''")}'" }
@@ -120,8 +148,11 @@ object RootCtl {
         return f to l
     }
 
-    fun log(lines: Int = 200): List<String> {
-        val obj = call("log", lines.toString()).json() ?: return emptyList()
+    fun log(lines: Int = 200): List<String> = logOrNull(lines) ?: emptyList()
+
+    /** Same as [log], but returns null when the CLI invocation or JSON parsing failed. */
+    fun logOrNull(lines: Int = 200): List<String>? {
+        val obj = call("log", lines.toString()).json() ?: return null
         return obj.getAsJsonArray("lines")?.map { it.asString } ?: emptyList()
     }
 
