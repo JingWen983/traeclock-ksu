@@ -41,11 +41,50 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             chk "git tag" "${GITHUB_REF_NAME:-}" "v$V"
           fi
-          # update.json 由 release job 在发版时自动回写，这里只做提示不阻断：
-          # 它落后于 VERSION 是正常的（还没发这版），但领先就说明有笔误。
-          if [ -f update.json ]; then
-            UJ_V=$(grep -o '"version"[^,]*' update.json | grep -o 'v[0-9.]*' | head -1 || true)
-            echo "update.json=$UJ_V (informational; refreshed on release)"
+          # update.json 由 release job 在发版上传 zip 后自动回写。
+          # main 发版前它暂时落后于 VERSION 是正常的（指向上一个已发布版本，避免 404），
+          # 但 JSON 格式、字段类型、版本码自洽、zipUrl 与 raw Markdown changelog 必须合法，
+          # 且 CHANGELOG.md 必须存在非空，否则直接阻断后续构建与发版。
+          python3 - <<'PYEOF'
+          import json, os, sys
+          errs = []
+          try:
+              with open("update.json", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception as e:
+              data = None
+              errs.append("update.json 不是合法 JSON: %s" % e)
+          if data is not None and not isinstance(data, dict):
+              errs.append("update.json 顶层必须是 JSON object")
+          elif isinstance(data, dict):
+              uv = data.get("version")
+              uc = data.get("versionCode")
+              zu = data.get("zipUrl")
+              cl = data.get("changelog")
+              if not isinstance(uv, str) or not uv.startswith("v"):
+                  errs.append("version 字段非法: %r" % (uv,))
+              if isinstance(uc, bool) or not isinstance(uc, int) or uc <= 0:
+                  errs.append("versionCode 必须是正整数: %r" % (uc,))
+              elif isinstance(uv, str) and uv.startswith("v"):
+                  parts = uv[1:].split(".")
+                  if len(parts) == 3 and all(p.isdigit() for p in parts):
+                      expect = int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2])
+                      if uc != expect:
+                          errs.append("versionCode(%s) 与 version(%s) 不自洽(期望 %s)" % (uc, uv, expect))
+                  else:
+                      errs.append("version 不是 vX.Y.Z 格式: %r" % (uv,))
+              if not isinstance(zu, str) or not (zu.startswith("https://github.com/") and zu.endswith("/TraeClock.zip")):
+                  errs.append("zipUrl 必须指向 GitHub Release 的 TraeClock.zip: %r" % (zu,))
+              if not isinstance(cl, str) or not (cl.startswith("https://raw.githubusercontent.com/") and cl.endswith("/CHANGELOG.md")):
+                  errs.append("changelog 必须是 raw.githubusercontent.com 上的 CHANGELOG.md（纯 Markdown，禁止网页链接）: %r" % (cl,))
+          if not (os.path.isfile("CHANGELOG.md") and os.path.getsize("CHANGELOG.md") > 0):
+              errs.append("CHANGELOG.md 不存在或为空")
+          for msg in errs:
+              print("::error file=update.json::" + msg)
+          sys.exit(1 if errs else 0)
+          PYEOF
+          if [ "$?" != "0" ]; then
+            fail=1
           fi
           exit $fail
 
@@ -256,10 +295,19 @@ jobs:
         with:
           name: manager-apk
 
-      # update.json 是 KernelSU 的自动更新清单：module.prop 里的 updateJson=
-      # 指向 raw.githubusercontent.com/.../main/update.json。这里在发版时用
-      # VERSION 生成并回提交到 main，保证清单版本永远跟最新 Release 一致，
-      # 不需要人手改第二处版本号。
+      # 先创建 Release 并上传 zip/APK，资产就绪后再回写 update.json，
+      # 彻底消除「清单已指向新版但 zip 尚未上传导致 404」的窗口。
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            TraeClock.zip
+            app-release-signed.apk
+          generate_release_notes: true
+
+      # update.json 是 KernelSU 的自动更新清单：module.prop 里的 updateJson= 指向
+      # raw.githubusercontent.com/.../main/update.json。changelog 必须指向 raw 纯
+      # Markdown CHANGELOG.md（KSU 直接取原文渲染 Markdown，不能填 HTML 网页链接）。
       - name: Refresh update.json (KernelSU update manifest)
         run: |
           set -euo pipefail
@@ -267,15 +315,25 @@ jobs:
           CODE=$(awk -F. -v v="$VERSION" 'BEGIN{split(v,a,"."); printf "%d", a[1]*10000 + a[2]*100 + a[3]}')
           TAG="v${VERSION}"
           REPO="${{ github.repository }}"
-          cat > update.json <<EOF
-          {
-            "version": "${TAG}",
-            "versionCode": ${CODE},
-            "zipUrl": "https://github.com/${REPO}/releases/download/${TAG}/TraeClock.zip",
-            "changelog": "https://github.com/${REPO}/releases/tag/${TAG}"
-          }
-          EOF
+          jq -n \
+            --arg version "$TAG" \
+            --argjson versionCode "$CODE" \
+            --arg zipUrl "https://github.com/${REPO}/releases/download/${TAG}/TraeClock.zip" \
+            --arg changelog "https://raw.githubusercontent.com/${REPO}/main/CHANGELOG.md" \
+            '{version: $version, versionCode: $versionCode, zipUrl: $zipUrl, changelog: $changelog}' \
+            > update.json
           cat update.json
+          python3 - <<'PYEOF'
+          import json, os, sys
+          d = json.load(open("update.json", encoding="utf-8"))
+          assert isinstance(d, dict), "update.json must be a JSON object"
+          assert isinstance(d["version"], str) and d["version"].startswith("v"), "version"
+          assert isinstance(d["versionCode"], int) and not isinstance(d["versionCode"], bool), "versionCode"
+          assert d["zipUrl"].startswith("https://github.com/") and d["zipUrl"].endswith("/TraeClock.zip"), "zipUrl"
+          assert d["changelog"].startswith("https://raw.githubusercontent.com/") and d["changelog"].endswith("/CHANGELOG.md"), "changelog"
+          assert os.path.isfile("CHANGELOG.md") and os.path.getsize("CHANGELOG.md") > 0, "CHANGELOG.md"
+          print("update.json self-check OK")
+          PYEOF
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if git diff --quiet -- update.json; then
@@ -285,11 +343,3 @@ jobs:
             git commit -m "chore(update): update.json -> ${TAG} (KernelSU 自动更新清单)"
             git push origin HEAD:main
           fi
-
-      - name: Create release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            TraeClock.zip
-            app-release-signed.apk
-          generate_release_notes: true

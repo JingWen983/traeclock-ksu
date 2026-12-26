@@ -101,6 +101,26 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.gestures.AnchoredDraggableDefaults
+import androidx.compose.foundation.gestures.AnchoredDraggableState
+import androidx.compose.foundation.gestures.DraggableAnchors
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.anchoredDraggable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.text.style.TextOverflow
+import kotlin.math.roundToInt
+import top.yukonga.miuix.kmp.basic.DropdownColors
+import top.yukonga.miuix.kmp.basic.DropdownDefaults
+import top.yukonga.miuix.kmp.basic.DropdownImpl
+import top.yukonga.miuix.kmp.basic.ListPopupColumn
+import top.yukonga.miuix.kmp.basic.PopupPositionProvider
+import top.yukonga.miuix.kmp.overlay.OverlayListPopup
+import top.yukonga.miuix.kmp.glass.GlassPopupDefaults
+import top.yukonga.miuix.kmp.glass.glassSurface
 
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -1344,6 +1364,8 @@ fun HomePage(listState: LazyListState, ui: HomeUiState, appScope: CoroutineScope
 
 // ── 账号 ─────────────────────────────────────────────────────────────────────
 
+private enum class AccountSwipeAnchor { Closed, Opened }
+
 @Composable
 fun AccountsPage(
     listState: LazyListState,
@@ -1360,8 +1382,28 @@ fun AccountsPage(
         var pendingEnabled by remember { mutableStateOf(mapOf<String, Boolean>()) }
         var pendingDelete by remember { mutableStateOf<AccountRow?>(null) }
         var lastDelete by remember { mutableStateOf<AccountRow?>(null) }
+        var openDeleteKey by remember { mutableStateOf<String?>(null) }
+        var menuKey by remember { mutableStateOf<String?>(null) }
+        val haptic = LocalHapticFeedback.current
+        val menuBackdrop = LocalAppBackdrop.current
+        val menuVisuals = GlassPopupDefaults.visuals()
+        val menuShape = remember { RoundedCornerShape(16.dp) }
+        val menuSurfaceFactory = remember(menuBackdrop, menuVisuals) {
+            glassSurface(backdrop = menuBackdrop, visuals = menuVisuals, cornerRadius = 16.dp)
+        }
+        val menuDropdownColors: DropdownColors = DropdownDefaults.dropdownColors(
+            contentColor = MiuixTheme.colorScheme.onSurface,
+            containerColor = Color.Transparent,
+            selectedContainerColor = Color.Transparent,
+            selectedContentColor = MiuixTheme.colorScheme.onSurface,
+        )
         val loadSeq = remember { AtomicInteger(0) }
         LaunchedEffect(pendingDelete) { if (pendingDelete != null) lastDelete = pendingDelete }
+        LaunchedEffect(filter) {
+            openDeleteKey = null
+            menuKey = null
+        }
+        LaunchedEffect(openDeleteKey) { if (openDeleteKey != null) menuKey = null }
 
         suspend fun fetchAccounts(f: String?) {
             val my = loadSeq.incrementAndGet()
@@ -1395,136 +1437,245 @@ fun AccountsPage(
         Box(Modifier.fillMaxSize()) {
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = pagePadding(PaddingValues(0.dp))) {
                 item(key = "account_filter_row") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 4.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                    ) {
                         CharChip("全部", filter == null) { onFilterChange(null) }
                         Apps.ALL.forEach { app -> CharChip(Apps.displayName(app), filter == app) { onFilterChange(app) } }
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            "左滑删除 · 长按操作",
+                            style = MiuixTheme.textStyles.footnote2,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
                 items(items = accounts, key = { "${it.app}:${it.userId}" }, contentType = { "account" }) { a ->
                     val aKey = "${a.app}:${a.userId}"
-                    AppCard(
+                    val density = LocalDensity.current
+                    val actionWidth = 88.dp
+                    val actionPx = with(density) { actionWidth.toPx() }
+                    val swipeState = remember { AnchoredDraggableState(initialValue = AccountSwipeAnchor.Closed) }
+                    LaunchedEffect(actionPx, swipeState) {
+                        swipeState.updateAnchors(
+                            DraggableAnchors {
+                                AccountSwipeAnchor.Closed at 0f
+                                AccountSwipeAnchor.Opened at -actionPx
+                            },
+                        )
+                    }
+                    val curOpenDeleteKey by rememberUpdatedState(openDeleteKey)
+                    LaunchedEffect(aKey, swipeState) {
+                        snapshotFlow { swipeState.targetValue }.collect { target ->
+                            when (target) {
+                                AccountSwipeAnchor.Opened -> {
+                                    if (curOpenDeleteKey != aKey) openDeleteKey = aKey
+                                    menuKey = null
+                                }
+                                AccountSwipeAnchor.Closed -> {
+                                    if (curOpenDeleteKey == aKey) openDeleteKey = null
+                                }
+                            }
+                        }
+                    }
+                    LaunchedEffect(openDeleteKey, swipeState) {
+                        if (openDeleteKey != aKey && (swipeState.currentValue != AccountSwipeAnchor.Closed || swipeState.targetValue != AccountSwipeAnchor.Closed)) {
+                            swipeState.animateTo(AccountSwipeAnchor.Closed)
+                        }
+                    }
+
+                    Box(
                         modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).animateItem(),
                     ) {
-                        Column(Modifier.padding(start = 16.dp, bottom = 12.dp, top = 16.dp, end = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        // 底层左滑露出的删除区（右对齐 88dp 红色圆角块）
+                        Box(
+                            modifier = Modifier.matchParentSize().clip(RoundedCornerShape(20.dp)),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .width(actionWidth)
+                                    .fillMaxHeight()
+                                    .background(MiuixTheme.colorScheme.errorContainer)
+                                    .clickable(enabled = ("delete:$aKey" !in busyKeys)) {
+                                        menuKey = null
+                                        openDeleteKey = null
+                                        if (swipeState.currentValue != AccountSwipeAnchor.Closed) {
+                                            appScope.launch { swipeState.animateTo(AccountSwipeAnchor.Closed) }
+                                        }
+                                        pendingDelete = a
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 Text(
-                                    a.name.ifEmpty { a.userId },
-                                    style = MiuixTheme.textStyles.body1,
-                                    fontWeight = FontWeight.Bold,
+                                    if ("delete:$aKey" in busyKeys) "删除中" else "删除",
+                                    style = MiuixTheme.textStyles.body2,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MiuixTheme.colorScheme.onErrorContainer,
                                     maxLines = 1,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Switch(
-                                    checked = pendingEnabled[aKey] ?: a.enabled,
-                                    enabled = !pendingEnabled.containsKey(aKey),
-                                    onCheckedChange = { checked ->
-                                        if (pendingEnabled.containsKey(aKey)) return@Switch
-                                        pendingEnabled = pendingEnabled + (aKey to checked)
-                                        launchAccountAction("enable:$aKey") {
-                                            try {
-                                                val r = runIoCatching { RootCtl.setEnabled(a.app, a.userId, checked) }.getOrNull()
-                                                if (r != null && r.code == 0) {
-                                                    notify(if (checked) "✅ 已启用该账号" else "已停用该账号")
-                                                } else {
-                                                    notify("❌ 切换失败：" + (r?.stdout?.take(100) ?: "网络或 root 异常"))
-                                                }
-                                            } finally {
-                                                pendingEnabled = pendingEnabled - aKey
-                                            }
-                                            fetchAccounts(filter)
-                                        }
-                                    },
                                 )
                             }
-                            Text(
-                                Apps.displayName(a.app) + " · " + listOfNotNull(
-                                    if (a.enabled) "已启用" else "已停用",
-                                    when (a.jwtStatus) {
-                                        "ok" -> "JWT 正常"
-                                        "warn" -> "JWT ${"%.0f".format(a.jwtExpHours ?: 0.0)}h"
-                                        "expired" -> "JWT 已过期"
-                                        else -> null
-                                    },
-                                    if (a.needsRelogin) "需重登" else null,
-                                ).joinToString(" · "),
-                                style = MiuixTheme.textStyles.footnote1,
-                                color = when {
-                                    a.needsRelogin || a.jwtStatus == "expired" -> MiuixTheme.colorScheme.error
-                                    else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                },
-                            )
-                            a.deviceId?.let {
-                                Text("指纹 $it", style = MiuixTheme.textStyles.footnote2, fontFamily = FontFamily.Monospace, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                            }
-                            if (a.needsRelogin && a.reloginReason.isNotEmpty()) {
-                                Text(
-                                    "重登原因：" + a.reloginReason,
-                                    style = MiuixTheme.textStyles.footnote2,
-                                    color = MiuixTheme.colorScheme.error,
-                                    maxLines = 3,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                TextButton(
-                                    text = if (a.app == Apps.TRAE) "刷新 JWT" else "刷新凭证",
-                                    enabled = ("refresh:$aKey" !in busyKeys),
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        launchAccountAction("refresh:$aKey") {
-                                            if (a.app == Apps.TRAE) {
-                                                val r = runIoCatching { RootCtl.traeRefresh(a.userId) }.getOrNull()
-                                                notify(if (r != null && r.code == 0) "✅ JWT 已刷新" else "❌ 刷新 JWT 失败：" + (r?.stdout?.take(120) ?: "异常"))
-                                            } else {
-                                                val r = runIoCatching { RootCtl.wbRefresh(a.userId) }.getOrNull()
-                                                val j = r?.json()
-                                                if (j.boolField("ok") == true) {
-                                                    notify("✅ WorkBuddy 凭证已刷新")
-                                                } else {
-                                                    notify("❌ " + (j.strField("error") ?: r?.stdout?.take(120) ?: "刷新失败"))
-                                                }
-                                            }
-                                            fetchAccounts(filter)
-                                        }
-                                    },
-                                )
-                                TextButton(
-                                    text = if (a.app == Apps.WB && a.needsRelogin) "解除重登标记" else "解除冷却",
-                                    enabled = ("cd:$aKey" !in busyKeys),
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        launchAccountAction("cd:$aKey") {
-                                            val n = runIoCatching { RootCtl.clearCooldown(a.userId) }.getOrNull()
-                                            notify(
-                                                when {
-                                                    n == null -> "❌ 解除失败"
-                                                    n > 0 && a.app == Apps.WB -> "✅ 已解除该账号重登标记（$n 项），可点「刷新凭证」或等下一轮签到探测"
-                                                    n > 0 -> "✅ 已解除该账号冷却（$n 条）"
-                                                    else -> "该账号当前没有可解除的冷却/重登标记"
-                                                }
-                                            )
-                                            fetchAccounts(filter)
-                                        }
-                                    },
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
-                            ) {
-                                TextButton(
-                                    text = if ("delete:$aKey" in busyKeys) "删除中…" else "删除",
+                        }
+
+                        // 前景卡片：卡面只保留信息与启用开关；长按弹玻璃菜单，横向左滑露出删除
+                        AppCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .anchoredDraggable(
+                                    state = swipeState,
+                                    orientation = Orientation.Horizontal,
                                     enabled = ("delete:$aKey" !in busyKeys),
-                                    onClick = { pendingDelete = a },
-                                    colors = ButtonDefaults.textButtonColors(
-                                        color = MiuixTheme.colorScheme.errorContainer,
-                                        textColor = MiuixTheme.colorScheme.onErrorContainer,
+                                    flingBehavior = AnchoredDraggableDefaults.flingBehavior(
+                                        state = swipeState,
+                                        positionalThreshold = { distance: Float -> distance * 0.4f },
                                     ),
                                 )
+                                .offset {
+                                    val off = try { swipeState.requireOffset() } catch (_: IllegalStateException) { 0f }
+                                    IntOffset(off.roundToInt(), 0)
+                                }
+                                .pointerInput(aKey, haptic) {
+                                    detectTapGestures(
+                                        onLongPress = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            openDeleteKey = null
+                                            menuKey = aKey
+                                        },
+                                        onTap = {
+                                            openDeleteKey = null
+                                        },
+                                    )
+                                },
+                        ) {
+                            Column(Modifier.padding(start = 16.dp, bottom = 14.dp, top = 16.dp, end = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        a.name.ifEmpty { a.userId },
+                                        style = MiuixTheme.textStyles.body1,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Switch(
+                                        checked = pendingEnabled[aKey] ?: a.enabled,
+                                        enabled = !pendingEnabled.containsKey(aKey),
+                                        onCheckedChange = { checked ->
+                                            if (pendingEnabled.containsKey(aKey)) return@Switch
+                                            pendingEnabled = pendingEnabled + (aKey to checked)
+                                            launchAccountAction("enable:$aKey") {
+                                                try {
+                                                    val r = runIoCatching { RootCtl.setEnabled(a.app, a.userId, checked) }.getOrNull()
+                                                    if (r != null && r.code == 0) {
+                                                        notify(if (checked) "✅ 已启用该账号" else "已停用该账号")
+                                                    } else {
+                                                        notify("❌ 切换失败：" + (r?.stdout?.take(100) ?: "网络或 root 异常"))
+                                                    }
+                                                } finally {
+                                                    pendingEnabled = pendingEnabled - aKey
+                                                }
+                                                fetchAccounts(filter)
+                                            }
+                                        },
+                                    )
+                                }
+                                Text(
+                                    Apps.displayName(a.app) + " · " + listOfNotNull(
+                                        if (a.enabled) "已启用" else "已停用",
+                                        when (a.jwtStatus) {
+                                            "ok" -> "JWT 正常"
+                                            "warn" -> "JWT ${"%.0f".format(a.jwtExpHours ?: 0.0)}h"
+                                            "expired" -> "JWT 已过期"
+                                            else -> null
+                                        },
+                                        if (a.needsRelogin) "需重登" else null,
+                                    ).joinToString(" · "),
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = when {
+                                        a.needsRelogin || a.jwtStatus == "expired" -> MiuixTheme.colorScheme.error
+                                        else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                    },
+                                )
+                                a.deviceId?.let {
+                                    Text("指纹 $it", style = MiuixTheme.textStyles.footnote2, fontFamily = FontFamily.Monospace, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                                }
+                                if (a.needsRelogin && a.reloginReason.isNotEmpty()) {
+                                    Text(
+                                        "重登原因：" + a.reloginReason,
+                                        style = MiuixTheme.textStyles.footnote2,
+                                        color = MiuixTheme.colorScheme.error,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+
+                        // 长按玻璃二级菜单：常驻组合切 show，放在本卡片外层 Box 内以保证锚点是本卡
+                        OverlayListPopup(
+                            show = menuKey == aKey,
+                            alignment = PopupPositionProvider.Align.TopStart,
+                            enableWindowDim = false,
+                            onDismissRequest = { if (menuKey == aKey) menuKey = null },
+                        ) {
+                            Box(
+                                modifier = Modifier.then(menuSurfaceFactory(menuShape)),
+                            ) {
+                                ListPopupColumn {
+                                    DropdownImpl(
+                                        text = if (a.app == Apps.TRAE) "刷新 JWT" else "刷新凭证",
+                                        optionSize = 2,
+                                        isSelected = false,
+                                        index = 0,
+                                        dropdownColors = menuDropdownColors,
+                                        enabled = ("refresh:$aKey" !in busyKeys),
+                                        onSelectedIndexChange = {
+                                            menuKey = null
+                                            launchAccountAction("refresh:$aKey") {
+                                                if (a.app == Apps.TRAE) {
+                                                    val r = runIoCatching { RootCtl.traeRefresh(a.userId) }.getOrNull()
+                                                    notify(if (r != null && r.code == 0) "✅ JWT 已刷新" else "❌ 刷新 JWT 失败：" + (r?.stdout?.take(120) ?: "异常"))
+                                                } else {
+                                                    val r = runIoCatching { RootCtl.wbRefresh(a.userId) }.getOrNull()
+                                                    val j = r?.json()
+                                                    if (j.boolField("ok") == true) {
+                                                        notify("✅ WorkBuddy 凭证已刷新")
+                                                    } else {
+                                                        notify("❌ " + (j.strField("error") ?: r?.stdout?.take(120) ?: "刷新失败"))
+                                                    }
+                                                }
+                                                fetchAccounts(filter)
+                                            }
+                                        },
+                                    )
+                                    DropdownImpl(
+                                        text = if (a.app == Apps.WB && a.needsRelogin) "解除重登标记" else "解除冷却",
+                                        optionSize = 2,
+                                        isSelected = false,
+                                        index = 1,
+                                        dropdownColors = menuDropdownColors,
+                                        enabled = ("cd:$aKey" !in busyKeys),
+                                        onSelectedIndexChange = {
+                                            menuKey = null
+                                            launchAccountAction("cd:$aKey") {
+                                                val n = runIoCatching { RootCtl.clearCooldown(a.userId) }.getOrNull()
+                                                notify(
+                                                    when {
+                                                        n == null -> "❌ 解除失败"
+                                                        n > 0 && a.app == Apps.WB -> "✅ 已解除该账号重登标记（$n 项），可点「刷新凭证」或等下一轮签到探测"
+                                                        n > 0 -> "✅ 已解除该账号冷却（$n 条）"
+                                                        else -> "该账号当前没有可解除的冷却/重登标记"
+                                                    }
+                                                )
+                                                fetchAccounts(filter)
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                     }

@@ -2,5 +2,5 @@
   "version": "v0.5.50",
   "versionCode": 550,
   "zipUrl": "https://github.com/JingWen983/traeclock-ksu/releases/download/v0.5.50/TraeClock.zip",
-  "changelog": "https://github.com/JingWen983/traeclock-ksu/releases/tag/v0.5.50"
+  "changelog": "https://raw.githubusercontent.com/JingWen983/traeclock-ksu/main/CHANGELOG.md"
 }
