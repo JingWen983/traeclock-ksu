@@ -41,6 +41,27 @@ impl Event {
         }
     }
 
+    /// Round summary with structured permanent-failure count (upstream M16 回提配套:
+    /// failed 中属于凭证级永久失效、重试无解的部分单列 permanent_failed)。
+    pub fn done_with_permanent(
+        ok: usize,
+        already: usize,
+        failed: usize,
+        skipped: usize,
+        permanent_failed: usize,
+    ) -> Event {
+        Event {
+            kind: "done".into(),
+            fields: json!({
+                "ok": ok,
+                "already": already,
+                "failed": failed,
+                "skipped": skipped,
+                "permanent_failed": permanent_failed
+            }),
+        }
+    }
+
     /// Account skipped: "no check-in task today" (activities not open / not in
     /// the campaign pool). Deliberately not a failure — no retry, no fail push.
     pub fn account_skip(index: usize, user_id: &str, name: &str, message: &str) -> Event {

@@ -52,6 +52,10 @@ pub struct Account {
     pub domain: Option<String>,
     pub needs_relogin: bool,
     pub relogin_reason: String,
+    /// 最近一次观测到 401 的 unix 秒（上游 issue #298 P3 近期 401 探活窗口；
+    /// 落盘持久化是因为 Android 上 daemon 与一次性 CLI credits 是不同进程，
+    /// 上游进程内静态表跨不了本端进程边界）。恢复可用/刷新成功/换新凭证时清除。
+    pub last_401_at: Option<i64>,
     // ── shared lifecycle ──
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
@@ -78,6 +82,11 @@ pub struct RoundRecord {
     /// neither a success nor a failure — must not trigger the failure retry gate.
     #[serde(default)]
     pub skipped: usize,
+    /// Permanent failures subset of failed (upstream wb_checkin event permanent
+    /// flag: RefreshFail::Auth / NoRefreshToken / post-refresh 401). Excluded
+    /// from retry scheduling — re-login is the only cure, not another retry.
+    #[serde(default)]
+    pub permanent_failed: usize,
     /// Daily attempt counter (v0.5.25): how many rounds ran for this app
     /// today, used to cap full-failure retries. Resets each new day.
     #[serde(default)]
@@ -300,6 +309,34 @@ impl Store {
         cd.updated_at = Some(crate::util::now_iso_local());
         self.save_cooldowns(&cd)?;
         Ok(removed)
+    }
+
+    /// 清除 WorkBuddy 账号的重登标记与近期 401 可疑标记（uid = None 清全部 WB 账号），
+    /// 返回实际清除的账号数。与 Trae cooldowns.json 分开：WB 判死走 needs_relogin。
+    pub fn clear_wb_relogin_marks(&self, uid: Option<&str>) -> Result<usize, String> {
+        let mut file = self.accounts();
+        let mut cleared = 0usize;
+        for a in file.accounts.iter_mut() {
+            if a.app != APP_WB {
+                continue;
+            }
+            if let Some(u) = uid {
+                if a.user_id != u {
+                    continue;
+                }
+            }
+            if a.needs_relogin || !a.relogin_reason.is_empty() || a.last_401_at.is_some() {
+                a.needs_relogin = false;
+                a.relogin_reason.clear();
+                a.last_401_at = None;
+                a.updated_at = Some(crate::util::now_iso_local());
+                cleared += 1;
+            }
+        }
+        if cleared > 0 {
+            self.save_accounts(&file)?;
+        }
+        Ok(cleared)
     }
 
     pub fn state(&self) -> RunState {

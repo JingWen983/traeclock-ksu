@@ -97,7 +97,13 @@ struct StatusOutcome {
     message: String,
 }
 
-fn status_check(agent: &ureq::Agent, cfg: &AppConfig, jwt: &str, dev: &DeviceEntry) -> StatusOutcome {
+fn status_check(
+    agent: &ureq::Agent,
+    cfg: &AppConfig,
+    jwt: &str,
+    dev: &DeviceEntry,
+    store: Option<&crate::store::Store>,
+) -> StatusOutcome {
     let none = |message: &str| StatusOutcome {
         ok: false,
         checked_in: None,
@@ -109,8 +115,14 @@ fn status_check(agent: &ureq::Agent, cfg: &AppConfig, jwt: &str, dev: &DeviceEnt
         let msg = if raw.is_empty() { "网络异常".to_string() } else { raw };
         return none(&msg);
     }
+    if !(200..300).contains(&status) || !body.as_ref().is_some_and(|b| b.is_object()) {
+        if let Some(s) = store {
+            http::log_upstream_response_detail(s, "trae_checkin status", status, &raw);
+        }
+    }
     let Some(data) = body.filter(|b| b.is_object()) else {
-        let head: String = raw.chars().take(200).collect();
+        let clean = http::sanitize_upstream_body_for_log(&raw);
+        let head: String = clean.chars().take(160).collect();
         return none(&format!("非 JSON 响应: {head}"));
     };
     let code = data.get("code").and_then(Value::as_i64);
@@ -140,11 +152,17 @@ fn signin_request(
     cfg: &AppConfig,
     jwt: &str,
     dev: &DeviceEntry,
+    store: Option<&crate::store::Store>,
 ) -> (bool, String, Option<i64>, i32, Option<Value>) {
     let (status, body, raw) = http::post_json(agent, SIGNIN_URL, &build_headers(cfg, jwt, dev), &json!({}));
     if status == 0 {
         let msg = if raw.is_empty() { "网络异常".to_string() } else { raw };
         return (false, msg, None, 0, None);
+    }
+    if !(200..300).contains(&status) || !body.as_ref().is_some_and(|b| b.is_object()) {
+        if let Some(s) = store {
+            http::log_upstream_response_detail(s, "trae_checkin claim", status, &raw);
+        }
     }
     match body.filter(|b| b.is_object()) {
         Some(data) => {
@@ -157,7 +175,8 @@ fn signin_request(
             (code == Some(0), msg, code, status, Some(data))
         }
         None => {
-            let head: String = raw.chars().take(200).collect();
+            let clean = http::sanitize_upstream_body_for_log(&raw);
+            let head: String = clean.chars().take(160).collect();
             (false, format!("HTTP {status}: 非 JSON 响应: {head}"), None, status, None)
         }
     }
@@ -171,10 +190,11 @@ fn signin_with_retry(
     jwt: &str,
     dev: &DeviceEntry,
     retry: u32,
+    store: Option<&crate::store::Store>,
 ) -> (bool, String, Option<i64>, i32, Option<Value>) {
     let mut last = (false, "无重试".to_string(), None, 0, None);
     for attempt in 0..=retry {
-        last = signin_request(agent, cfg, jwt, dev);
+        last = signin_request(agent, cfg, jwt, dev, store);
         if last.0 || last.2.is_some() {
             return last;
         }
@@ -224,6 +244,7 @@ fn checkin_one(
     cfg: &AppConfig,
     cooldowns: &mut CooldownState,
     acc: &Account,
+    store: Option<&crate::store::Store>,
 ) -> (AccountStatus, String, String, Option<i64>, i64, Option<&'static str>, i64, Option<i64>) {
     let Some(jwt_raw) = acc.jwt.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     else {
@@ -264,7 +285,7 @@ fn checkin_one(
     let dev = device_for(cfg, &uid);
 
     // status pre-check: skip already-checked-in accounts
-    let pre = status_check(agent, cfg, &jwt_raw, &dev);
+    let pre = status_check(agent, cfg, &jwt_raw, &dev, store);
     if pre.ok && pre.checked_in == Some(true) {
         return (AccountStatus::Already, uid, pre.message, pre.credits, 0, None, 0, Some(0));
     }
@@ -286,11 +307,11 @@ fn checkin_one(
 
     // claim
     let (ok, msg, code, http_status, claim_data) =
-        signin_with_retry(agent, cfg, &jwt_raw, &dev, cfg.retry);
+        signin_with_retry(agent, cfg, &jwt_raw, &dev, cfg.retry, store);
     if ok {
         cooldowns.clear(&uid);
         let mut recheck = || {
-            let r = status_check(agent, cfg, &jwt_raw, &dev);
+            let r = status_check(agent, cfg, &jwt_raw, &dev, store);
             (r.ok, r.credits)
         };
         let (credits, delta, _src) =
@@ -405,7 +426,7 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
         }
 
         let (status, uid, msg, credits, delta, error_type, cd_secs, code) =
-            checkin_one(&agent, cfg, &mut cooldowns, acc);
+            checkin_one(&agent, cfg, &mut cooldowns, acc, Some(store));
         match status {
             AccountStatus::Already => {
                 already += 1;
@@ -554,7 +575,7 @@ mod tests {
             ..Default::default()
         };
         let (status, uid, msg, _, _, err, cooldown, code) =
-            checkin_one(&agent, &cfg, &mut cd, &acc);
+            checkin_one(&agent, &cfg, &mut cd, &acc, None);
         assert_eq!(status, AccountStatus::Fail);
         assert_eq!(uid, "u1");
         assert_ne!(msg, "我的Trae");
@@ -581,7 +602,7 @@ mod tests {
             ..Default::default()
         };
         let (status, uid, msg, _, _, err, cooldown, _) =
-            checkin_one(&agent, &cfg, &mut cd, &acc);
+            checkin_one(&agent, &cfg, &mut cd, &acc, None);
         assert_eq!(status, AccountStatus::Fail);
         assert_eq!(uid, "u2");
         assert!(msg.contains("JWT 无法解析"), "{msg}");

@@ -124,18 +124,18 @@ fn record_credit_diffs(
     }
 }
 
-/// Persist the round result. Fix (v0.5.25): a round where NOTHING succeeded
-/// (ok+already == 0 and there was something to do) no longer marks the day as
-/// "ran" — the daemon will re-attempt on its next wake instead of skipping the
-/// app until tomorrow. Empty rounds (no enabled accounts) still mark the day,
-/// otherwise the daemon would hammer the scheduler every 10 minutes forever.
-/// Also keeps a rolling daily attempt counter (state.retry_attempts) so the
-/// daemon can cap full-failure retries per day.
+/// Persist the round result. Scheduling of retries is derived from
+/// RoundRecord by schedule::next_due / closed_today (v0.5.49: retryable failures
+/// exclude permanent_failed, so credential-dead accounts never cause retries).
 fn record_round(store: &Store, app: &str, done: &Value) {
     let ok = done.get("ok").and_then(|x| x.as_i64()).unwrap_or(0) as usize;
     let already = done.get("already").and_then(|x| x.as_i64()).unwrap_or(0) as usize;
     let failed = done.get("failed").and_then(|x| x.as_i64()).unwrap_or(0) as usize;
     let skipped = done.get("skipped").and_then(|x| x.as_i64()).unwrap_or(0) as usize;
+    let permanent_failed = done
+        .get("permanent_failed")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0) as usize;
     let mut state: RunState = store.state();
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     // reset the daily retry counter on a new day
@@ -156,6 +156,7 @@ fn record_round(store: &Store, app: &str, done: &Value) {
         already,
         failed,
         skipped,
+        permanent_failed,
         attempts: attempts + 1,
     };
     state.last_rounds.insert(app.to_string(), rec);
@@ -170,8 +171,10 @@ pub fn round_accomplished(done: &Value) -> bool {
     let already = done.get("already").and_then(|x| x.as_i64()).unwrap_or(0) as usize;
     let failed = done.get("failed").and_then(|x| x.as_i64()).unwrap_or(0) as usize;
     let skipped = done.get("skipped").and_then(|x| x.as_i64()).unwrap_or(0) as usize;
-    // skip = 今天没有签到任务（上游 3.9.5）：不是失败，不该触发当日重试
-    ok + already + skipped > 0 || (ok + already + failed + skipped == 0)
+    let permanent_failed = done.get("permanent_failed").and_then(|x| x.as_i64()).unwrap_or(0) as usize;
+    // 保留旧「存在任一非失败终态即 true」语义（skipped 与 permanent_failed 同属非重试终态）；
+    // 真实逐轮重试门由 schedule::closed_today / next_due 判定（要求 retryable_failed == 0）。
+    ok + already + skipped + permanent_failed > 0 || (ok + already + failed + skipped == 0)
 }
 
 #[cfg(test)]
@@ -259,6 +262,24 @@ mod tests {
         // mixed: one skipped, one failed → still a failure day (retry allowed)
         let mixed = serde_json::json!({ "ok": 0, "already": 0, "failed": 1, "skipped": 1 });
         assert!(round_accomplished(&mixed)); // skipped>0 closes the day
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permanent_failures_close_round_and_persist_to_round_record() {
+        assert!(round_accomplished(&json!({"ok": 0, "already": 0, "failed": 2, "permanent_failed": 2})));
+        assert!(round_accomplished(&json!({"ok": 1, "already": 0, "failed": 1, "permanent_failed": 1})));
+        // 真实重试门是 schedule::closed_today（要求 retryable_failed==0），已在 schedule 测试覆盖
+        assert!(!crate::schedule::closed_today(&crate::store::RoundRecord { time: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(), app: APP_WB.into(), ok: 0, already: 0, failed: 2, skipped: 0, permanent_failed: 1, attempts: 1 }, chrono::Local::now()));
+
+        let dir = tmpdir();
+        let store = Store::new(&dir);
+        let done = json!({"ok": 0, "already": 0, "failed": 2, "skipped": 0, "permanent_failed": 2});
+        record_round(&store, APP_WB, &done);
+        let st = store.state();
+        let rec = st.last_rounds.get(APP_WB).expect("round recorded");
+        assert_eq!((rec.failed, rec.permanent_failed), (2, 2));
+        assert!(crate::schedule::closed_today(rec, chrono::Local::now()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

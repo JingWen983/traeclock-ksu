@@ -164,9 +164,12 @@ fn run_with_net_backoff(store: &Store, cfg: &AppConfig, app: &str, log: &Log) {
         let already = v.get("already").and_then(|x| x.as_i64()).unwrap_or(0);
         let failed = v.get("failed").and_then(|x| x.as_i64()).unwrap_or(0);
         let skipped = v.get("skipped").and_then(|x| x.as_i64()).unwrap_or(0);
-        log.info(&format!("{app} round done: ok={ok} already={already} failed={failed} skipped={skipped}"));
-        // retry only when the whole round failed AND the network is actually down
-        if failed == 0 || ok > 0 || already > 0 || net_ok {
+        let permanent_failed = v.get("permanent_failed").and_then(|x| x.as_i64()).unwrap_or(0);
+        log.info(&format!("{app} round done: ok={ok} already={already} failed={failed} (permanent={permanent_failed}) skipped={skipped}"));
+        // retry only when the whole round failed AND the network is actually down;
+        // 纯永久失败（需重新登录）轮即使断网也不空耗轮内退避重试。
+        let retryable = (failed - permanent_failed.min(failed)).max(0);
+        if retryable == 0 || ok > 0 || already > 0 || net_ok {
             return;
         }
         if attempt + 1 < NET_RETRY_MAX {

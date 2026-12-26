@@ -1057,6 +1057,15 @@ fun AccountsPage(showAddSheet: Boolean, onShowAddSheetChange: (Boolean) -> Unit)
                             a.deviceId?.let {
                                 Text("指纹 $it", style = MiuixTheme.textStyles.footnote2, fontFamily = FontFamily.Monospace, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                             }
+                            if (a.needsRelogin && a.reloginReason.isNotEmpty()) {
+                                Text(
+                                    "重登原因：" + a.reloginReason,
+                                    style = MiuixTheme.textStyles.footnote2,
+                                    color = MiuixTheme.colorScheme.error,
+                                    maxLines = 3,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (a.app == Apps.TRAE) {
                                     TextButton(
@@ -1068,16 +1077,33 @@ fun AccountsPage(showAddSheet: Boolean, onShowAddSheetChange: (Boolean) -> Unit)
                                             }
                                         },
                                     )
+                                } else if (a.app == Apps.WB) {
+                                    TextButton(
+                                        text = "刷新凭证",
+                                        onClick = {
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) { RootCtl.wbRefresh(a.userId) }
+                                                val j = res.json()
+                                                result = if (j?.get("ok")?.asBoolean == true) {
+                                                    "✅ WorkBuddy 凭证已刷新"
+                                                } else {
+                                                    "❌ " + (j?.get("error")?.asString ?: "刷新失败")
+                                                }
+                                                refresh()
+                                            }
+                                        },
+                                    )
                                 }
                                 TextButton(
-                                    text = "解除冷却",
+                                    text = if (a.app == Apps.WB && a.needsRelogin) "解除重登标记" else "解除冷却",
                                     onClick = {
                                         scope.launch {
                                             val n = withContext(Dispatchers.IO) { RootCtl.clearCooldown(a.userId) }
                                             result = when {
-                                                n == null -> "❌ 解除冷却失败"
+                                                n == null -> "❌ 解除失败"
+                                                n > 0 && a.app == Apps.WB -> "✅ 已解除该账号重登标记（$n 项），可点「刷新凭证」或等下一轮签到探测"
                                                 n > 0 -> "✅ 已解除该账号冷却（$n 条）"
-                                                else -> "该账号当前没有冷却记录"
+                                                else -> "该账号当前没有可解除的冷却/重登标记"
                                             }
                                             refresh()
                                         }

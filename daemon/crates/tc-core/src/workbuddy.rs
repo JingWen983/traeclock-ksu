@@ -22,7 +22,9 @@ use crate::util::sha256_hex;
 
 /// Desktop UA must carry a version — bare "WorkBuddy" is detected as "-" in
 /// the personal-center request log (issue #48, a detectable fingerprint).
-pub const WB_DESKTOP_UA: &str = "WorkBuddy/5.5.6";
+/// v0.5.49 对齐上游 wb_common::WB_DESKTOP_UA：上游实测桌面端 5.8.4，旧值 5.5.6
+/// 已是淘汰版本，与在网客户端主流版本偏离本身是弱风控特征（P4）。
+pub const WB_DESKTOP_UA: &str = "WorkBuddy/5.8.4";
 
 pub const BILLING_BASE_CN: &str = "https://www.codebuddy.cn";
 pub const BILLING_BASE_GLOBAL: &str = "https://www.workbuddy.ai";
@@ -133,18 +135,45 @@ pub fn build_auth_headers(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshFail {
     NoRefreshToken,
+    /// 网络不可达 / 5xx / 429 限流 / 408 超时（瞬态，不标记重登录）
     Network,
+    /// 真凭证级 4xx（401/403/400 invalid_grant 等）拒绝：refresh token 已失效
     Auth,
+    /// 200 但响应无 accessToken / 非 JSON（响应结构异常，不标记重登录）
     BadResponse,
+}
+
+/// 非 200 HTTP 状态 → 刷新失败分类（移植上游 classify_refresh_status，2026-12-24 A）：
+/// 429（限流）/408（请求超时）归 Network 瞬态——若归 Auth 会被置位链升级为不可逆
+/// needs_relogin，上游 refresh 端点限流时全池健康账号被误杀。其余 4xx 归 Auth，
+/// 5xx 及其余非 200 状态归 Network。
+pub fn classify_refresh_status(status: i32) -> RefreshFail {
+    if status == 429 || status == 408 {
+        RefreshFail::Network
+    } else if (400..500).contains(&status) {
+        RefreshFail::Auth
+    } else {
+        RefreshFail::Network
+    }
+}
+
+/// refresh 失败是否凭证级永久失效（上游 refresh_fail_permanent）：仅 Auth 与
+/// NoRefreshToken 归永久；Network / BadResponse 属瞬态，保留重试窗口。
+pub fn refresh_fail_permanent(f: RefreshFail) -> bool {
+    matches!(f, RefreshFail::Auth | RefreshFail::NoRefreshToken)
 }
 
 /// POST plugin refresh (X-Refresh-Token only allowed on this endpoint).
 /// New expires fields backfilled from expiresIn/refreshExpiresIn seconds.
-/// Third item = upstream `error`/`error_description` detail (issue #118): lets the
-/// caller tell "session expired" apart from "account banned" instead of guessing.
+/// Third item = upstream `error`/`error_description` detail (issue #118，经脱敏；
+/// 仅 Auth 携带，瞬态 Network/BadResponse 一律 None，避免文案误导用户去重登).
+/// `store` 提供时把非 200 / 200 非 JSON 原始响应脱敏落入 checkin.log（上游 3.9.15
+/// log_upstream_response_detail 口径）。成功时 fail 槽沿用上游 _ex 的 NoRefreshToken
+/// 占位，消费方按 new.is_some() 先判成功（或取 fail_out）。
 pub fn refresh_token_once_ex(
     agent: &ureq::Agent,
     creds: &Creds,
+    store: Option<&Store>,
 ) -> (Option<Creds>, RefreshFail, Option<String>) {
     if creds.refresh_token.is_empty() {
         return (None, RefreshFail::NoRefreshToken, None);
@@ -156,18 +185,27 @@ pub fn refresh_token_once_ex(
     if status == 0 {
         return (None, RefreshFail::Network, None);
     }
-    if (400..500).contains(&status) {
-        return (None, RefreshFail::Auth, refresh_detail(body.as_ref()));
-    }
     if status != 200 {
-        return (None, RefreshFail::Network, None); // 5xx etc.: do not mark relogin
+        if let Some(s) = store {
+            http::log_upstream_response_detail(s, "wb_refresh", status, &_raw);
+        }
+        let fail = classify_refresh_status(status);
+        let detail = if matches!(fail, RefreshFail::Auth) {
+            refresh_fail_detail(body.as_ref(), &_raw)
+        } else {
+            None // 瞬态结论不携带上游细节，调用方走「稍后自动重试」干净文案
+        };
+        return (None, fail, detail);
     }
     let Some(body) = body else {
+        if let Some(s) = store {
+            http::log_upstream_response_detail(s, "wb_refresh 200-non-json", 200, &_raw);
+        }
         return (None, RefreshFail::BadResponse, None);
     };
     let acc = dig(&body, &["accessToken"]).and_then(|v| v.as_str()).unwrap_or("").to_string();
     if acc.is_empty() {
-        return (None, RefreshFail::BadResponse, refresh_detail(Some(&body)));
+        return (None, RefreshFail::BadResponse, None);
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut out = creds.clone();
@@ -203,18 +241,88 @@ pub fn expires_in_secs(v: &Value) -> Option<i64> {
 }
 
 /// 上游失败详情透传（issue #118）：取 `error` / `error_description` / `message`，
-/// 用于把「会话失效」与「账号封禁」区分开（仅诊断用途，不改变分类）。
-fn refresh_detail(body: Option<&Value>) -> Option<String> {
-    let b = body?;
-    for key in ["error_description", "error", "message"] {
-        if let Some(s) = dig(b, &[key]).and_then(Value::as_str) {
-            let s = s.trim();
-            if !s.is_empty() {
-                return Some(s.to_string());
+/// 按上游 refresh_fail_detail 合并去重（另含 msg / errorMessage / description），
+/// JSON 无识别字段时回退原文（先净化再按字符截断 ≤160，防中文多字节 panic）。
+pub fn refresh_fail_detail(parsed: Option<&Value>, raw: &str) -> Option<String> {
+    let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(v) = parsed {
+        let mut parts: Vec<&str> = Vec::new();
+        for k in [
+            "error",
+            "error_description",
+            "message",
+            "msg",
+            "errorMessage",
+            "description",
+        ] {
+            if let Some(s) = v
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !parts.contains(&s) {
+                    parts.push(s);
+                }
             }
         }
+        if !parts.is_empty() {
+            return Some(http::sanitize_upstream_body_for_log(&collapse(&parts.join(": "))));
+        }
     }
-    None
+    let raw_c = collapse(raw.trim());
+    if raw_c.is_empty() {
+        return None;
+    }
+    let sanitized = http::sanitize_upstream_body_for_log(&raw_c);
+    let cut = sanitized
+        .char_indices()
+        .nth(160)
+        .map(|(i, _)| i)
+        .unwrap_or(sanitized.len());
+    Some(sanitized[..cut].to_string())
+}
+
+/// 上游错误细节 → 用户可读处置提示（上游 refresh_fail_hint，issue #118）：
+/// 封禁/限制关键词优先于会话失效词（防混合文案被误安抚为「重登可恢复」）；
+/// 不含 forbidden（WAF/HTTP 403 拦截页普遍含该词，避免误判封禁）。
+pub fn refresh_fail_hint(detail: &str) -> &'static str {
+    let d = detail.to_ascii_lowercase();
+    if d.contains("disabled")
+        || d.contains("banned")
+        || d.contains("suspended")
+        || d.contains("blocked")
+    {
+        "疑似账号被禁用/限制，请到官方平台确认"
+    } else if d.contains("invalid_grant") || d.contains("session") || d.contains("token is not active") {
+        "服务端会话已失效（被迫下线，非账号封禁），重新登录即可恢复"
+    } else {
+        "refresh token 已被服务端拒绝，重新登录或重新导入凭证可恢复"
+    }
+}
+
+/// 识别 APISIX/openresty 边缘网关返回的 HTML 401（上游 #278 is_edge_html_401）：
+/// HTML 文档特征与网关指纹/标题必须同现——这类 401 是请求形态被上游风控拒绝，
+/// 而非账号 token 失效，不得据此走刷新失败置位 needs_relogin。
+pub fn is_edge_html_401(status: i32, raw: &str) -> bool {
+    if status != 401 {
+        return false;
+    }
+    let b = raw.to_ascii_lowercase();
+    let html_doc = b.contains("<html") || b.contains("<!doctype html");
+    let gw_fp = b.contains("openresty") || b.contains("apisix");
+    html_doc && (gw_fp || b.contains("authorization required"))
+}
+
+/// 近期 401 探活观察窗口（上游 issue #298 P3：6 小时）。
+pub const WB_401_PROBE_WINDOW_SECS: i64 = 6 * 3600;
+
+/// 窗口内观测过 401 → AT 即使本地显示剩余有效期充足也可能已被服务端吊销，
+/// 惰性续期门放行一次真刷新探活（成功=自愈清标记，Auth 失败=置位重登）。
+pub fn recent_wb_401(last_401_at: Option<i64>, now_secs: i64) -> bool {
+    last_401_at
+        .map(|ts| now_secs - ts < WB_401_PROBE_WINDOW_SECS)
+        .unwrap_or(false)
 }
 
 /// Lazy renewal gate (port of `lazy_renew_skippable`): access_token remaining
@@ -312,14 +420,23 @@ fn deep_reward_dig(v: &Value, depth: usize) -> Option<f64> {
 }
 
 /// Today checked-in? New path falls back to old path. → (checked, status_ok)
-fn checkin_status(agent: &ureq::Agent, headers: &[(String, String)], urls: &Urls) -> (Option<bool>, bool) {
+fn checkin_status(
+    agent: &ureq::Agent,
+    store: &Store,
+    headers: &[(String, String)],
+    urls: &Urls,
+) -> (Option<bool>, bool) {
     for url in [&urls.checkin_status, &urls.checkin_status_old] {
-        let (status, body, _raw) = http::post_json(agent, url, headers, &json!({}));
+        let (status, body, raw) = http::post_json(agent, url, headers, &json!({}));
         if status == 401 {
+            if is_edge_html_401(status, &raw) {
+                http::log_upstream_response_detail(store, "wb_checkin status edge401", status, &raw);
+                continue; // 边缘网关风控 HTML 401：不当凭证失效，尝试旧路径/执行链
+            }
             return (None, false);
         }
         if status == 200 {
-            if let Some(b) = body.filter(|b| b.is_object()) {
+            if let Some(b) = body.as_ref().filter(|b| b.is_object()) {
                 let mut v = dig(&b, &["today_checked_in", "todayCheckedIn", "checked_in", "checkedIn"]);
                 if v.is_none() {
                     v = dig(&b, &["checked", "is_checked"]);
@@ -329,19 +446,32 @@ fn checkin_status(agent: &ureq::Agent, headers: &[(String, String)], urls: &Urls
                 }
                 return (None, true); // 200 but field missing: unknown, not fatal
             }
+            if body.is_none() {
+                http::log_upstream_response_detail(store, "wb_checkin status 200-non-json", 200, &raw);
+            }
+        } else if status != 0 {
+            http::log_upstream_response_detail(store, "wb_checkin status", status, &raw);
         }
         // other statuses try the old path
     }
     (None, false)
 }
 
-/// Execute check-in → (kind, message, reward, dbg_keys).
-/// kind ∈ success / already / fail / auth (caller refreshes + retries once).
+fn delayed_credit_pending(body: &Value) -> bool {
+    py_truthy(dig(body, &["credit_delayed", "creditDelayed"]))
+}
+
+/// Execute check-in → (kind, message, reward, delayed, dbg_keys).
+/// kind ∈ success / already / fail / auth (caller refreshes + retries once);
+/// delayed = credit_delayed 真值次日到账（上游 issue #180，跳过当场差值兜底与误报）；
+/// 边缘网关 HTML 401 归 fail 不归 auth（#278：风控拦截非凭证失效）。
+#[allow(clippy::type_complexity)]
 fn checkin_do(
     agent: &ureq::Agent,
+    store: &Store,
     headers: &[(String, String)],
     urls: &Urls,
-) -> (String, String, Option<f64>, Option<String>) {
+) -> (String, String, Option<f64>, bool, Option<String>) {
     let (mut status, mut body, mut raw) = http::post_json(agent, &urls.checkin_do, headers, &json!({}));
     if status == 0 {
         let alt = urls.alt().checkin_do;
@@ -352,8 +482,18 @@ fn checkin_do(
             raw = r.2;
         }
     }
+    if is_edge_html_401(status, &raw) {
+        http::log_upstream_response_detail(store, "wb_checkin daily-checkin edge401", status, &raw);
+        return (
+            "fail".into(),
+            "边缘网关拦截（HTTP 401 HTML，疑似请求风控而非凭证失效，稍后重试）".into(),
+            None,
+            false,
+            None,
+        );
+    }
     if status == 401 {
-        return ("auth".into(), "登录态失效（401）".into(), None, None);
+        return ("auth".into(), "登录态失效（401）".into(), None, false, None);
     }
     let code: Option<i64> = body
         .as_ref()
@@ -363,9 +503,12 @@ fn checkin_do(
     let message = body.as_ref().and_then(|b| dig(b, &["message", "msg"])).map(|v| s_of(Some(v)));
     if status == 0 {
         let head: String = raw.chars().take(120).collect();
-        return ("fail".into(), format!("网络不可达: {head}"), None, None);
+        return ("fail".into(), format!("网络不可达: {head}"), None, false, None);
     }
     if (200..=201).contains(&status) || code.is_some_and(|c| c == 0 || c == 200) {
+        if status == 200 && body.is_none() {
+            http::log_upstream_response_detail(store, "wb_checkin daily-checkin 200-non-json", 200, &raw);
+        }
         let reward = body.as_ref().and_then(|b| {
             num_or_none(dig(
                 b,
@@ -376,7 +519,8 @@ fn checkin_do(
             ))
             .or_else(|| deep_reward_dig(b, 0))
         });
-        let dbg_keys = if reward.is_none() {
+        let delayed = reward.is_none() && body.as_ref().is_some_and(delayed_credit_pending);
+        let dbg_keys = if reward.is_none() && !delayed {
             body.as_ref().map(|b| {
                 let mut paths = Vec::new();
                 collect_key_paths(b, "", 0, &mut paths);
@@ -385,14 +529,17 @@ fn checkin_do(
         } else {
             None
         };
-        return ("success".into(), "签到成功".into(), reward, dbg_keys);
+        return ("success".into(), "签到成功".into(), reward, delayed, dbg_keys);
     }
     // already-checked-in tolerance (F-15): code:10001 / message contains 已签到 / repeat
     let msg_low = message.as_deref().unwrap_or("").to_ascii_lowercase();
     if code == Some(10001)
         || ["已签到", "repeat", "already"].iter().any(|k| msg_low.contains(k))
     {
-        return ("already".into(), "今日已签到".into(), None, None);
+        return ("already".into(), "今日已签到".into(), None, false, None);
+    }
+    if status != 0 {
+        http::log_upstream_response_detail(store, "wb_checkin daily-checkin", status, &raw);
     }
     let head: String = raw.chars().take(120).collect();
     let shown = message
@@ -402,6 +549,7 @@ fn checkin_do(
         "fail".into(),
         format!("{shown}（code={}）", code.map(|c| c.to_string()).unwrap_or_else(|| "None".into())),
         None,
+        false,
         None,
     )
 }
@@ -454,6 +602,13 @@ fn fetch_balance(agent: &ureq::Agent, headers: &[(String, String)], base: &str) 
 /// One WorkBuddy round (port of `run_checkin_round` core): serial accounts,
 /// 401 → refresh-once → single retry (never a second refresh, F-09),
 /// needs_relogin marked only on confirmed credential death.
+/// v0.5.49 上游同步（M16 回提 + issue #298 + 2026-12-24 审查批）：
+/// - 失败事件显式 `permanent` 字段（RefreshFail::Auth/NoRefreshToken、刷新后仍 401、
+///   needs_relogin 跳过、无凭证 → true；Network/BadResponse/业务失败 → false）；
+///   `done` 单列 `permanent_failed`，调度层不再对死号全天重试；
+/// - 近期 401 探活旁路：窗口内观测过 401 的账号绕过 lazy 门强制刷新探活，续期段
+///   遇到 Auth 拒绝直接置位 needs_relogin，瞬态失败不误标、继续用现有 AT 试签；
+/// - 边缘网关 HTML 401 走普通可重试 fail，不进入刷新判死链。
 pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
     let accounts_file = store.accounts();
     let accounts: Vec<Account> = accounts_file
@@ -467,6 +622,7 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
     let mut ok = 0usize;
     let mut already = 0usize;
     let mut failed = 0usize;
+    let mut permanent_failed = 0usize;
     let mut state = store.state();
     let mut accounts_file_mut = accounts_file.clone();
 
@@ -485,93 +641,160 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
 
         if acc.needs_relogin {
             failed += 1;
-            sink.emit(&Event::account_fail(idx, &aid, &name, "需重新登录，已跳过", None, None, None));
+            permanent_failed += 1;
+            emit_wb_fail(sink, idx, &aid, &name, "需重新登录，已跳过", true);
             continue;
         }
         let mut creds = Creds::from_account(acc);
         if creds.access_token.is_empty() {
             failed += 1;
-            sink.emit(&Event::account_fail(idx, &aid, &name, "无可用凭证（no_credential）", None, None, None));
+            permanent_failed += 1;
+            emit_wb_fail(sink, idx, &aid, &name, "无可用凭证（no_credential）", true);
             continue;
         }
-        // lazy refresh gate
+        // lazy refresh gate + 近期 401 探活旁路（issue #298 P3）
         let now_ms = chrono::Utc::now().timestamp_millis();
-        if !lazy_renew_skippable(creds.expires_at_ms, lazy_hours, now_ms)
+        let now_s = now_ms / 1000;
+        let cur_401_at = accounts_file_mut
+            .accounts
+            .iter()
+            .find(|a| a.app == APP_WB && a.user_id == aid)
+            .and_then(|a| a.last_401_at)
+            .or(acc.last_401_at);
+        let suspicious_401 = recent_wb_401(cur_401_at, now_s);
+        let expired_no_rt = matches!(creds.expires_at_ms, Some(exp) if exp <= now_ms)
+            && creds.refresh_token.is_empty();
+        if expired_no_rt || (suspicious_401 && creds.refresh_token.is_empty()) {
+            let reason = if expired_no_rt {
+                "凭证已过期且无 refreshToken（不可自愈），需重新登录"
+            } else {
+                "近期观测到 401 且无 refreshToken（不可自愈），需重新登录"
+            };
+            mark_needs_relogin(store, &mut accounts_file_mut, &aid, reason);
+            failed += 1;
+            permanent_failed += 1;
+            emit_wb_fail(sink, idx, &aid, &name, reason, true);
+            continue;
+        }
+        if (!lazy_renew_skippable(creds.expires_at_ms, lazy_hours, now_ms) || suspicious_401)
             && !creds.refresh_token.is_empty()
         {
-            if let Some(new) = refresh_token_once_ex(&agent, &creds).0 {
+            let (new_opt, fail_kind, detail) = refresh_token_once_ex(&agent, &creds, Some(store));
+            if let Some(new) = new_opt {
+                persist_creds(store, &mut accounts_file_mut, &aid, &new);
                 creds = new;
-                persist_creds(store, &mut accounts_file_mut, &aid, &creds);
+            } else if refresh_fail_permanent(fail_kind) {
+                // issue #298 P1-2：续期段凭证级失败也在此置位 needs_relogin
+                // （NoRefreshToken 仅近期有 401 证据才走到这里，无 401 的无 RT 未过期
+                // 账号不受 lazy 门触发或沿用原凭证试签）。
+                let mut reason = "凭证刷新被上游拒绝（凭证级失效），需重新登录".to_string();
+                if let Some(d) = detail.as_deref() {
+                    reason.push_str(&format!("；上游: {d}"));
+                }
+                mark_needs_relogin(store, &mut accounts_file_mut, &aid, &reason);
+                let message = match detail.as_deref() {
+                    Some(d) => format!("凭证刷新被上游拒绝，需重新登录；上游: {d}（{}）", refresh_fail_hint(d)),
+                    None => reason,
+                };
+                failed += 1;
+                permanent_failed += 1;
+                emit_wb_fail(sink, idx, &aid, &name, &message, true);
+                continue;
+            } else {
+                store.append_checkin_log(&format!(
+                    "wb: 账号 {aid} 凭证预刷新暂时失败（{fail_kind:?}），沿用现有凭证尝试签到"
+                ));
             }
         }
 
         let base = region_billing_base(&creds.domain);
         let urls = urls_for(base);
         let mut headers = build_auth_headers(cfg, &creds, false);
-        let (checked, ok_status) = checkin_status(&agent, &headers, &urls);
+        let (checked, ok_status) = checkin_status(&agent, store, &headers, &urls);
         if ok_status && checked == Some(true) {
+            clear_wb_401_mark(&mut accounts_file_mut, &aid);
             already += 1;
             sink.emit(&Event::account_already(idx, &aid, &name, None));
             continue;
         }
 
         let pre_balance = fetch_balance(&agent, &headers, base);
-        let (mut kind, mut message, mut reward, mut dbg_keys) =
-            checkin_do(&agent, &headers, &urls);
+        let (mut kind, mut message, mut reward, mut delayed, mut dbg_keys) =
+            checkin_do(&agent, store, &headers, &urls);
+        let mut permanent_mark: Option<bool> = None;
         if kind == "auth" {
             // 401: refresh once, retry the failure branch only (no second refresh)
-            match refresh_token_once_ex(&agent, &creds) {
-                (Some(new), _, _) => {
+            note_wb_401_mark(&mut accounts_file_mut, &aid, now_s);
+            let (new_opt, fail_reason, fail_detail) = refresh_token_once_ex(&agent, &creds, Some(store));
+            match new_opt {
+                Some(new) => {
                     persist_creds(store, &mut accounts_file_mut, &aid, &new);
                     creds = new;
                     headers = build_auth_headers(cfg, &creds, false);
-                    let r = checkin_do(&agent, &headers, &urls);
+                    let r = checkin_do(&agent, store, &headers, &urls);
                     kind = r.0;
                     message = r.1;
                     reward = r.2;
-                    dbg_keys = r.3;
+                    delayed = r.3;
+                    dbg_keys = r.4;
                     if kind == "auth" {
                         mark_needs_relogin(store, &mut accounts_file_mut, &aid, "签到重试后仍 401");
                         kind = "fail".into();
                         message = "登录态失效（刷新后仍 401），需重新登录".into();
+                        permanent_mark = Some(true);
                         reward = None;
+                        delayed = false;
                     }
                 }
-                (None, RefreshFail::Auth, detail) => {
-                    // issue #118：透传上游 error/error_description，区分会话失效与账号封禁
-                    let mut reason = "签到 refresh 失败".to_string();
-                    if let Some(d) = detail.as_deref() {
-                        reason.push_str(&format!("；上游: {d}"));
+                None => {
+                    // 上游 M16：按 RefreshFail 类型定格 permanent——仅 Auth/NoRefreshToken
+                    // 为凭证级失效（此处已有一次签到 401 证据）；429/408 已归 Network，
+                    // Network/BadResponse 为瞬态，文案不含「需重新登录」并保留当日重试。
+                    let auth_dead = refresh_fail_permanent(fail_reason);
+                    if auth_dead {
+                        let reason = match fail_reason {
+                            RefreshFail::NoRefreshToken => {
+                                "签到 refresh 失败：缺少 refresh_token".to_string()
+                            }
+                            _ => "签到 refresh 失败".to_string(),
+                        };
+                        let reason = match fail_detail.as_deref() {
+                            Some(d) => format!("{reason}；上游: {d}"),
+                            None => reason,
+                        };
+                        mark_needs_relogin(store, &mut accounts_file_mut, &aid, &reason);
+                        message = match fail_detail.as_deref() {
+                            Some(d) => format!(
+                                "登录态失效且刷新失败，需重新登录；上游: {d}（{}）",
+                                refresh_fail_hint(d)
+                            ),
+                            None => {
+                                if fail_reason == RefreshFail::NoRefreshToken {
+                                    "登录态失效且缺少 refresh_token，需重新登录".into()
+                                } else {
+                                    "登录态失效且刷新失败，需重新登录".into()
+                                }
+                            }
+                        };
+                    } else {
+                        message = match fail_detail.as_deref() {
+                            Some(d) => format!(
+                                "刷新暂时失败（网络/响应异常或他方进程刷新中），稍后自动重试；上游: {d}（{}）",
+                                refresh_fail_hint(d)
+                            ),
+                            None => "刷新暂时失败（网络/响应异常或他方进程刷新中），稍后自动重试".into(),
+                        };
                     }
-                    mark_needs_relogin(store, &mut accounts_file_mut, &aid, &reason);
                     kind = "fail".into();
-                    message = match detail.as_deref() {
-                        Some(d) => format!("登录态失效且刷新失败，需重新登录；上游: {d}"),
-                        None => "登录态失效且刷新失败，需重新登录".into(),
-                    };
+                    permanent_mark = Some(auth_dead);
                     reward = None;
-                }
-                (None, RefreshFail::NoRefreshToken, detail) => {
-                    // v0.5.28（上游 M16 同口径）：refresh_token 缺失/被清属登录态问题，
-                    // 要提示重新登录；此前落到下面的「网络抖动」文案，用户一直等自动重试。
-                    let mut reason = "签到 refresh 失败：缺少 refresh_token".to_string();
-                    if let Some(d) = detail.as_deref() {
-                        reason.push_str(&format!("；上游: {d}"));
-                    }
-                    mark_needs_relogin(store, &mut accounts_file_mut, &aid, &reason);
-                    kind = "fail".into();
-                    message = "登录态失效且缺少 refresh_token，需重新登录".into();
-                    reward = None;
-                }
-                (None, _, _) => {
-                    kind = "fail".into();
-                    message = "登录态刷新失败（网络），稍后重试".into();
-                    reward = None;
+                    delayed = false;
                 }
             }
         }
         // reward-by-diff fallback: only a positive diff is trusted
-        if kind == "success" && reward.is_none() {
+        // delayed（credit_delayed 次日到账）跳过当场差值兜底（上游 issue #180）
+        if kind == "success" && reward.is_none() && !delayed {
             if let Some(pre) = pre_balance {
                 if let Some(post) = fetch_balance(&agent, &headers, base) {
                     if post > pre {
@@ -581,11 +804,18 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
             }
         }
         if kind == "success" && reward.is_none() {
-            store.append_checkin_log(&format!("wb: 奖励未识别（{name}）响应键: {}",
-                dbg_keys.clone().unwrap_or_default()));
+            if delayed {
+                message = "签到成功（积分次日到账）".into();
+            } else {
+                store.append_checkin_log(&format!(
+                    "wb: 奖励未识别（{name}）响应键: {}",
+                    dbg_keys.clone().unwrap_or_default()
+                ));
+            }
         }
         match kind.as_str() {
             "success" => {
+                clear_wb_401_mark(&mut accounts_file_mut, &aid);
                 ok += 1;
                 if let Some(r) = reward {
                     state.push_credit(CreditRecord {
@@ -601,30 +831,74 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
                 ));
             }
             "already" => {
+                clear_wb_401_mark(&mut accounts_file_mut, &aid);
                 already += 1;
                 sink.emit(&Event::account_already(idx, &aid, &name, None));
             }
             _ => {
+                let perm = permanent_mark.unwrap_or(false);
                 failed += 1;
-                sink.emit(&Event::account_fail(idx, &aid, &name, &message, None, None, None));
+                if perm {
+                    permanent_failed += 1;
+                }
+                emit_wb_fail(sink, idx, &aid, &name, &message, perm);
             }
         }
     }
 
-    let _ = store.save_accounts(&accounts_file_mut);
+    if let Err(e) = store.save_accounts(&accounts_file_mut) {
+        store.append_checkin_log(&format!("wb: 账号文件落盘失败（{e}），部分刷新凭证可能未持久化"));
+    }
     let _ = store.save_state(&state);
     let now_txt = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     store.append_checkin_log(&format!(
-        "[{now_txt}] [wb] 成功{ok}/已签到{already}/失败{failed}/总计{}",
+        "[{now_txt}] [wb] 成功{ok}/已签到{already}/失败{failed}(永久{permanent_failed})/总计{}",
         accounts.len()
     ));
     // v0.5.45: WorkBuddy has no cooldown-skip bucket → skipped is always 0.
-    let skipped = 0usize;
-    sink.emit(&Event::done_with_skip(ok, already, failed, skipped));
-    Event::done_with_skip(ok, already, failed, skipped).to_json()
+    let done_ev = Event::done_with_permanent(ok, already, failed, 0, permanent_failed);
+    sink.emit(&done_ev);
+    done_ev.to_json()
 }
 
-fn persist_creds(store: &Store, file: &mut crate::store::AccountsFile, uid: &str, creds: &Creds) {
+fn emit_wb_fail(
+    sink: &mut dyn Sink,
+    index: usize,
+    user_id: &str,
+    name: &str,
+    message: &str,
+    permanent: bool,
+) {
+    let mut ev = Event::account_fail(index, user_id, name, message, None, None, None);
+    if let Value::Object(map) = &mut ev.fields {
+        map.insert("permanent".to_string(), json!(permanent));
+        if permanent {
+            map.insert("fail_kind".to_string(), json!("permanent_auth"));
+        }
+    }
+    sink.emit(&ev);
+}
+
+pub(crate) fn note_wb_401_mark(file: &mut crate::store::AccountsFile, uid: &str, now_s: i64) {
+    for a in file.accounts.iter_mut() {
+        if a.app == APP_WB && a.user_id == uid {
+            a.last_401_at = Some(now_s);
+        }
+    }
+}
+
+pub(crate) fn clear_wb_401_mark(file: &mut crate::store::AccountsFile, uid: &str) -> bool {
+    let mut changed = false;
+    for a in file.accounts.iter_mut() {
+        if a.app == APP_WB && a.user_id == uid && a.last_401_at.is_some() {
+            a.last_401_at = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub fn persist_creds(store: &Store, file: &mut crate::store::AccountsFile, uid: &str, creds: &Creds) {
     for a in file.accounts.iter_mut() {
         if a.app == APP_WB && a.user_id == uid {
             a.access_token = Some(creds.access_token.clone());
@@ -633,13 +907,43 @@ fn persist_creds(store: &Store, file: &mut crate::store::AccountsFile, uid: &str
             a.refresh_token_expires_at = creds.refresh_expires_at_ms.map(|ms| ms / 1000);
             a.needs_relogin = false;
             a.relogin_reason.clear();
+            a.last_401_at = None; // clear_wb_401：刷新成功即凭证自愈，清除近期 401 标记
             a.updated_at = Some(crate::util::now_iso_local());
         }
     }
-    let _ = store.save_accounts(file);
+    // 上游审查 C-M2：RT 一次性轮换下旧 RT 已作废，落盘失败必须显式留痕，不能静默吞错。
+    if let Err(e) = store.save_accounts(file) {
+        store.append_checkin_log(&format!(
+            "wb: 账号 {uid} 刷新成功但落库失败（{e}）——新凭证仅本轮内存有效，重启后需重新登录"
+        ));
+    }
 }
 
-fn mark_needs_relogin(store: &Store, file: &mut crate::store::AccountsFile, uid: &str, reason: &str) {
+/// reason 主干（「；上游: {detail}」之前的稳定部分，上游 relogin_reason_trunk）。
+pub(crate) fn relogin_reason_trunk(reason: &str) -> &str {
+    match reason.find("；上游:") {
+        Some(i) => &reason[..i],
+        None => reason,
+    }
+}
+
+pub fn mark_needs_relogin(
+    store: &Store,
+    file: &mut crate::store::AccountsFile,
+    uid: &str,
+    reason: &str,
+) {
+    // 上游 2026-12-24 B②/C：已标记且 reason 主干相同（仅上游 detail 抖动）→ 去重命中，
+    // 跳过重复落库与日志刷屏，并保留首次完整 reason。
+    for a in file.accounts.iter() {
+        if a.app == APP_WB && a.user_id == uid {
+            if a.needs_relogin
+                && relogin_reason_trunk(&a.relogin_reason) == relogin_reason_trunk(reason)
+            {
+                return;
+            }
+        }
+    }
     for a in file.accounts.iter_mut() {
         if a.app == APP_WB && a.user_id == uid {
             a.needs_relogin = true;
@@ -647,8 +951,12 @@ fn mark_needs_relogin(store: &Store, file: &mut crate::store::AccountsFile, uid:
             a.updated_at = Some(crate::util::now_iso_local());
         }
     }
-    let _ = store.save_accounts(file);
-    store.append_checkin_log(&format!("wb: 账号 {uid} 已标记需重新登录（{reason}）"));
+    match store.save_accounts(file) {
+        Ok(()) => store.append_checkin_log(&format!("wb: 账号 {uid} 已标记需重新登录（{reason}）")),
+        Err(e) => store.append_checkin_log(&format!(
+            "wb: 账号 {uid} needs_relogin 落库失败，本次标记未持久化，下轮重试自动重写（原因: {e}）"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -750,5 +1058,144 @@ mod tests {
         assert!(py_truthy(Some(&json!(1))));
         assert!(py_truthy(Some(&json!("x"))));
         assert!(py_truthy(Some(&json!({}))));
+    }
+
+    #[test]
+    fn desktop_ua_matches_upstream_584() {
+        assert_eq!(WB_DESKTOP_UA, "WorkBuddy/5.8.4");
+    }
+
+    #[test]
+    fn classify_refresh_status_429_408_are_transient() {
+        assert_eq!(classify_refresh_status(429), RefreshFail::Network);
+        assert_eq!(classify_refresh_status(408), RefreshFail::Network);
+        assert_eq!(classify_refresh_status(500), RefreshFail::Network);
+        assert_eq!(classify_refresh_status(503), RefreshFail::Network);
+        assert_eq!(classify_refresh_status(400), RefreshFail::Auth);
+        assert_eq!(classify_refresh_status(401), RefreshFail::Auth);
+        assert_eq!(classify_refresh_status(403), RefreshFail::Auth);
+        assert_eq!(classify_refresh_status(404), RefreshFail::Auth);
+        assert!(refresh_fail_permanent(RefreshFail::Auth));
+        assert!(refresh_fail_permanent(RefreshFail::NoRefreshToken));
+        assert!(!refresh_fail_permanent(RefreshFail::Network));
+        assert!(!refresh_fail_permanent(RefreshFail::BadResponse));
+    }
+
+    #[test]
+    fn refresh_detail_extracts_sanitizes_and_falls_back_to_raw() {
+        let parsed = json!({
+            "error": "invalid_grant",
+            "error_description": "invalid_grant",
+            "message": "token is not active eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.sig123"
+        });
+        let d = refresh_fail_detail(Some(&parsed), "ignored").unwrap();
+        assert!(d.starts_with("invalid_grant: token is not active"), "{d}");
+        assert!(d.contains("<jwt>"), "{d}");
+        assert!(!d.contains("eyJhbGci"), "{d}");
+
+        let raw = format!("<html>\r\n <body>token=Secret123456789 {}</body>\n</html>", "错".repeat(300));
+        let d2 = refresh_fail_detail(None, &raw).unwrap();
+        assert!(!d2.contains("Secret123456789"), "{d2}");
+        assert!(!d2.contains('\n'), "{d2}");
+        assert_eq!(d2.chars().count(), 160);
+        assert_eq!(refresh_fail_detail(None, "   "), None);
+
+        assert_eq!(
+            refresh_fail_hint("session revoked (account banned)"),
+            "疑似账号被禁用/限制，请到官方平台确认"
+        );
+        assert_eq!(
+            refresh_fail_hint("invalid_grant: Session doesn't have required client"),
+            "服务端会话已失效（被迫下线，非账号封禁），重新登录即可恢复"
+        );
+        assert_eq!(
+            refresh_fail_hint("token is not active"),
+            "服务端会话已失效（被迫下线，非账号封禁），重新登录即可恢复"
+        );
+        assert_eq!(
+            refresh_fail_hint("HTTP 403 Forbidden"),
+            "refresh token 已被服务端拒绝，重新登录或重新导入凭证可恢复"
+        );
+    }
+
+    #[test]
+    fn edge_html_401_requires_double_feature_and_recent_401_window() {
+        let html = r#"<!DOCTYPE html><html><head><title>401 Authorization Required</title></head><body><center>nginx</center><hr><center>openresty</center></body></html>"#;
+        assert!(is_edge_html_401(401, html));
+        assert!(!is_edge_html_401(403, html));
+        assert!(!is_edge_html_401(401, r#"{"code":401,"msg":"token invalid, APISIX"}"#));
+        assert!(!is_edge_html_401(401, r#"{"msg":"authorization required"}"#));
+
+        assert!(!recent_wb_401(None, 10_000));
+        assert!(recent_wb_401(Some(10_000 - 3600), 10_000));
+        assert!(!recent_wb_401(Some(10_000 - 7 * 3600), 10_000));
+    }
+
+    #[test]
+    fn delayed_credit_pending_flags_t1_reward() {
+        assert!(delayed_credit_pending(&json!({"code": 0, "data": {"credit_delayed": true}})));
+        assert!(delayed_credit_pending(&json!({"creditDelayed": 1})));
+        assert!(!delayed_credit_pending(&json!({"code": 0, "data": {"credit_delayed": false}})));
+        assert!(!delayed_credit_pending(&json!({"credit": 50})));
+    }
+
+    #[test]
+    fn relogin_trunk_dedup_persist_and_clear_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tc-wb-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(&dir);
+        store.ensure_dirs().unwrap();
+        let mut file = crate::store::AccountsFile {
+            accounts: vec![Account {
+                app: APP_WB.into(),
+                user_id: "w1".into(),
+                name: "wb1".into(),
+                enabled: true,
+                access_token: Some("old-at".into()),
+                refresh_token: Some("old-rt".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store.save_accounts(&file).unwrap();
+
+        assert_eq!(
+            relogin_reason_trunk("签到 refresh 失败；上游: a（提示1）"),
+            "签到 refresh 失败"
+        );
+        mark_needs_relogin(&store, &mut file, "w1", "签到 refresh 失败；上游: detail-A");
+        let saved1 = store.accounts();
+        assert!(saved1.accounts[0].needs_relogin);
+        assert_eq!(saved1.accounts[0].relogin_reason, "签到 refresh 失败；上游: detail-A");
+
+        mark_needs_relogin(&store, &mut file, "w1", "签到 refresh 失败；上游: detail-B（提示）");
+        assert_eq!(
+            store.accounts().accounts[0].relogin_reason,
+            "签到 refresh 失败；上游: detail-A"
+        );
+        mark_needs_relogin(&store, &mut file, "w1", "签到重试后仍 401；上游: detail-C");
+        assert_eq!(store.accounts().accounts[0].relogin_reason, "签到重试后仍 401；上游: detail-C");
+
+        note_wb_401_mark(&mut file, "w1", 12345);
+        let nc = Creds {
+            access_token: "new-at".into(),
+            refresh_token: "new-rt".into(),
+            expires_at_ms: Some(1_800_000_000_000),
+            ..Default::default()
+        };
+        persist_creds(&store, &mut file, "w1", &nc);
+        let after_refresh = store.accounts().accounts[0].clone();
+        assert!(!after_refresh.needs_relogin);
+        assert!(after_refresh.relogin_reason.is_empty());
+        assert_eq!(after_refresh.last_401_at, None);
+        assert_eq!(after_refresh.access_token.as_deref(), Some("new-at"));
+        assert_eq!(after_refresh.refresh_token.as_deref(), Some("new-rt"));
+
+        mark_needs_relogin(&store, &mut file, "w1", "手动测试标记");
+        assert_eq!(store.clear_wb_relogin_marks(Some("w1")).unwrap(), 1);
+        assert_eq!(store.clear_wb_relogin_marks(Some("w1")).unwrap(), 0);
+        assert!(!store.accounts().accounts[0].needs_relogin);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -139,6 +139,9 @@ object RootCtl {
 
     fun traeRefresh(uid: String): CtlResult = call("trae-refresh", uid)
 
+    /** 手动刷新一个 WorkBuddy 账号凭证（v0.5.49 wb-refresh）。 */
+    fun wbRefresh(uid: String): CtlResult = call("wb-refresh", uid)
+
     fun wbStart(): JsonObject? = call("wb-start").json()
 
     fun wbPoll(state: String): CtlResult = call("wb-poll", state)

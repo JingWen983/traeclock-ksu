@@ -7,8 +7,9 @@
 //!   (jitter off → window_start).
 //! - Today not run yet: before pick → At(today pick); at/after pick → RunNow
 //!   (catch-up: a missed window is never skipped).
-//! - Today ran and closed cleanly (ok+already>0 && failed==0), or attempts hit
-//!   MAX_DAILY_ATTEMPTS → At(tomorrow pick).
+//! - Today ran and closed cleanly (no retryable failures and at least one success
+//!   or permanent failure — permanent credential failures never retry), or
+//!   attempts hit MAX_DAILY_ATTEMPTS → At(tomorrow pick).
 //! - Today ran but still has failures → retry after a fixed gap (30 min in jitter
 //!   mode, upstream 3.9.12; 10 min otherwise), but never before cooling accounts
 //!   thaw (cooldown-skipped round = retry when thawed, never a 60 s busy loop).
@@ -80,9 +81,18 @@ fn round_ts(time: &str) -> Option<i64> {
 }
 
 /// A round today that closed the day cleanly: something succeeded and nothing failed.
+/// v0.5.49（上游 wb_checkin permanent 字段口径）：failed 里的凭证级永久失败
+/// （permanent_failed）不参与重试判定；纯永久失败轮（ok=0、failed==permanent_failed>0）
+/// 也视为当日闭环（对齐上游 scheduler retryable==0 → Ok(done) mark_run），不再
+/// 对着必须重新登录的死号全天重试 8 轮。Trae 冷却跳过（skipped）仍不算闭环，
+/// 维持冷却解冻后再试的原语义。
 pub fn closed_today(rec: &RoundRecord, now: DateTime<Local>) -> bool {
     let today = now.format("%Y-%m-%d").to_string();
-    rec.time.starts_with(&today) && rec.failed == 0 && rec.ok + rec.already > 0
+    let permanent = rec.permanent_failed.min(rec.failed);
+    let retryable_failed = rec.failed - permanent;
+    rec.time.starts_with(&today)
+        && retryable_failed == 0
+        && (rec.ok + rec.already > 0 || permanent > 0)
 }
 
 /// When is `app` due next?
@@ -168,8 +178,41 @@ mod tests {
             already,
             failed,
             skipped,
+            permanent_failed: 0,
             attempts,
         }
+    }
+
+    #[test]
+    fn wb_permanent_failures_do_not_trigger_day_long_retries() {
+        let cfg = AppConfig::default();
+        let now = at(2026, 10, 11, 9, 10);
+        let tomorrow_target = pick_ts(&cfg, "wb", 2026, 10, 12);
+
+        // 全部失败均为永久失效（needs_relogin / Auth refresh 拒绝）→ 当日闭环到明天 pick
+        let mut all_perm = rec("2026-10-11T09:05:00", 0, 0, 2, 0, 1);
+        all_perm.app = "wb".into();
+        all_perm.permanent_failed = 2;
+        assert!(closed_today(&all_perm, now));
+        assert_eq!(next_due(&cfg, "wb", &facts(Some(all_perm)), now), NextDue::At(tomorrow_target));
+
+        // 1 成功 + 1 永久失效 → 同样闭环，不为死号空转重试
+        let mut mixed_ok = rec("2026-10-11T09:05:00", 1, 0, 1, 0, 1);
+        mixed_ok.app = "wb".into();
+        mixed_ok.permanent_failed = 1;
+        assert!(closed_today(&mixed_ok, now));
+        assert_eq!(next_due(&cfg, "wb", &facts(Some(mixed_ok)), now), NextDue::At(tomorrow_target));
+
+        // 1 永久失效 + 1 瞬时失败 → 仍可重试（且只关心可恢复失败）
+        let mut retryable = rec("2026-10-11T09:05:00", 0, 0, 2, 0, 1);
+        retryable.app = "wb".into();
+        retryable.permanent_failed = 1;
+        assert!(!closed_today(&retryable, now));
+        let last_ts = round_ts("2026-10-11T09:05:00").unwrap();
+        assert_eq!(
+            next_due(&cfg, "wb", &facts(Some(retryable)), now),
+            NextDue::At(last_ts + RETRY_GAP_JITTER_SECS)
+        );
     }
 
     fn facts(last: Option<RoundRecord>) -> SchedFacts {

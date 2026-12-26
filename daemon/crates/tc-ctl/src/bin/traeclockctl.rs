@@ -18,7 +18,8 @@
 //!   trae-refresh <uid>          — force refresh one Trae account
 //!   wb-start <name?>            — WorkBuddy OAuth: state → {state, auth_url}
 //!   wb-poll <state>             — WorkBuddy OAuth: poll once → token if done
-//!   clear-cooldown [uid|all]    — 清除账号冷却（AuthRejected/NoJwt 等永久冷却也在解除范围内）
+//!   wb-refresh <uid>            — force refresh one WorkBuddy account (v0.5.49)
+//!   clear-cooldown [uid|all]    — 清除账号冷却 / WB 重登标记（永久冷却与 needs_relogin 均在范围内）
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -72,6 +73,7 @@ fn main() {
         Some("trae-refresh") => cmd_trae_refresh(&store, args.get(1).map(String::as_str)),
         Some("wb-start") => cmd_wb_start(&store),
         Some("wb-poll") => cmd_wb_poll(&store, args.get(1).map(String::as_str)),
+        Some("wb-refresh") => cmd_wb_refresh(&store, args.get(1).map(String::as_str)),
         Some("daemon-pid") => cmd_daemon_pid(&store),
         _ => {
             print_usage();
@@ -84,7 +86,7 @@ fn main() {
 fn print_usage() {
     eprintln!(
         "usage: traeclockctl <status|accounts|add|remove|enable|disable|run-now|config|log|checkin-log|clean-logs|\
-trae-login-url|trae-callback|trae-add-jwt|trae-import-local|trae-import-probe|trae-refresh|wb-start|wb-poll|clear-cooldown|credits|credit-diffs|debug-credits|daemon-pid> [args]"
+trae-login-url|trae-callback|trae-add-jwt|trae-import-local|trae-import-probe|trae-refresh|wb-start|wb-poll|wb-refresh|clear-cooldown|credits|credit-diffs|debug-credits|daemon-pid> [args]"
     );
 }
 
@@ -514,6 +516,7 @@ fn merge_account(a: &mut Account, v: &serde_json::Value, app: &str, now: &str) {
             }
             a.needs_relogin = false;
             a.relogin_reason.clear();
+            a.last_401_at = None;
         }
         _ => {}
     }
@@ -875,6 +878,7 @@ fn cmd_wb_poll(store: &Store, state_id: Option<&str>) -> i32 {
         existing.access_token_expires_at = exp_s;
         existing.needs_relogin = false;
         existing.relogin_reason.clear();
+        existing.last_401_at = None;
         existing.updated_at = Some(now);
     } else {
         file.accounts.push(Account {
@@ -1151,13 +1155,80 @@ fn cmd_daemon_pid(store: &Store) -> i32 {
 /// 账号一旦被判死就永远静默跳过——这里是管理器「解除冷却」按钮的落地命令。
 fn cmd_clear_cooldown(store: &Store, uid: Option<&str>) -> i32 {
     let uid = uid.map(str::trim).filter(|s| !s.is_empty());
+    let uid = match uid {
+        Some(u) if u != "all" => Some(u),
+        _ => None,
+    };
     match store.clear_cooldowns(uid) {
-        Ok(n) => ok_json(serde_json::json!({
-            "ok": true,
-            "cleared": n,
-            "scope": uid.unwrap_or("all"),
-        })),
+        Ok(n) => {
+            // v0.5.49：WB 判死走 needs_relogin（非 cooldowns.json）——同一入口一并解除，
+            // 解除后由下一轮签到/手动 wb-refresh 重新探测凭证。按 user_id 跨池同 uid 清理无副作用
+            // （clear_wb_relogin_marks 只匹配 app == wb）。
+            let wb_cleared = store.clear_wb_relogin_marks(uid).unwrap_or(0);
+            ok_json(serde_json::json!({
+                "ok": true,
+                "cleared": n + wb_cleared,
+                "cleared_cooldowns": n,
+                "cleared_relogin": wb_cleared,
+                "scope": uid.unwrap_or("all"),
+            }))
+        }
         Err(e) => err_json(e),
+    }
+}
+
+/// 手动刷新一个 WorkBuddy 账号凭证（对应 Trae 的 trae-refresh）：
+/// 成功落新 AT/RT 并清 needs_relogin 与近期 401 标记；Auth 拒绝置位 needs_relogin
+/// （reason 主干去重）；429/408/网络瞬态失败不标死，返回干净重试文案。
+fn cmd_wb_refresh(store: &Store, uid: Option<&str>) -> i32 {
+    let Some(uid) = uid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return err_json("缺少 user_id 参数".into());
+    };
+    let file = store.accounts();
+    let Some(acc) = file.accounts.iter().find(|a| a.app == APP_WB && a.user_id == uid) else {
+        return err_json("WorkBuddy 账号不存在".into());
+    };
+    let creds = tc_core::workbuddy::Creds::from_account(acc);
+    if creds.refresh_token.is_empty() {
+        return err_json("该账号无 refresh_token，请重新登录".into());
+    }
+    let agent = tc_core::http::agent(30);
+    let (new_opt, fail, detail) =
+        tc_core::workbuddy::refresh_token_once_ex(&agent, &creds, Some(store));
+    let mut cur = store.accounts();
+    match new_opt {
+        Some(new) => {
+            let exp_s = new.expires_at_ms.map(|ms| ms / 1000);
+            tc_core::workbuddy::persist_creds(store, &mut cur, uid, &new);
+            ok_json(serde_json::json!({
+                "ok": true,
+                "access_token_expires_at": exp_s,
+                "needs_relogin": false
+            }))
+        }
+        None => {
+            let msg = if fail == tc_core::workbuddy::RefreshFail::Auth {
+                tc_core::workbuddy::mark_needs_relogin(
+                    store,
+                    &mut cur,
+                    uid,
+                    &match detail.as_deref() {
+                        Some(d) => format!("手动刷新凭证被上游拒绝，需重新登录；上游: {d}"),
+                        None => "手动刷新凭证被上游拒绝，需重新登录".to_string(),
+                    },
+                );
+                match detail.as_deref() {
+                    Some(d) => format!(
+                        "凭证被上游拒绝，需重新登录；上游: {d}（{}）",
+                        tc_core::workbuddy::refresh_fail_hint(d)
+                    ),
+                    None => "凭证被上游拒绝，需重新登录".into(),
+                }
+            } else {
+                "刷新暂时失败（网络异常 / 上游限流或响应异常），请稍后重试，未标记重登录".into()
+            };
+            err_json(msg)
+        }
     }
 }
 

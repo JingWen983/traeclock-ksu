@@ -221,17 +221,28 @@ pub fn trae_usage_raw(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> (i
 
 /// WB balance + packages via billing meter summary (port of balance_from_summary
 /// + packages_from chains, web_platform headers as the source uses).
-pub fn wb_credits(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> CreditRow {
+pub fn wb_credits_inner(
+    store: Option<&Store>,
+    agent: &ureq::Agent,
+    cfg: &AppConfig,
+    acc: &Account,
+) -> (CreditRow, bool) {
     let name = if acc.name.is_empty() { acc.user_id.clone() } else { acc.name.clone() };
     let mut row = CreditRow::empty(APP_WB, &acc.user_id, &name);
+    if acc.needs_relogin {
+        // 已标死号不空耗上游请求；原因全文在账号页展示
+        row.message = "需重新登录（详见账号页重登原因）".into();
+        return (row, false);
+    }
     let Some(token) = acc.access_token.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
         row.message = "无 access_token".into();
-        return row;
+        return (row, false);
     };
     let domain = acc.domain.clone().unwrap_or_default();
     let base = crate::workbuddy::region_billing_base(&domain);
     let creds = crate::workbuddy::Creds {
         access_token: token,
+        refresh_token: acc.refresh_token.clone().unwrap_or_default(),
         uid: acc.user_id.clone(),
         domain,
         ..Default::default()
@@ -240,28 +251,44 @@ pub fn wb_credits(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> Credit
     let url = format!("{base}/billing/meter/get-user-resource-summary");
     let (status, body, raw) = http::post_json(agent, &url, &headers, &json!({}));
     if status == 401 {
+        if crate::workbuddy::is_edge_html_401(status, &raw) {
+            if let Some(s) = store {
+                http::log_upstream_response_detail(s, "wb_credits summary edge401", status, &raw);
+            }
+            row.message = "边缘网关拦截（401 HTML，疑似风控而非凭证失效）".into();
+            return (row, false);
+        }
         row.message = "登录态失效（401）".into();
-        return row;
+        return (row, true);
     }
     if status != 200 {
-        row.message = format!("HTTP {status}: {}", short(&raw));
-        return row;
+        if let Some(s) = store {
+            http::log_upstream_response_detail(s, "wb_credits summary", status, &raw);
+        }
+        row.message = format!("HTTP {status}: {}", short(&http::sanitize_upstream_body_for_log(&raw)));
+        return (row, false);
     }
     let Some(b) = body else {
+        if let Some(s) = store {
+            http::log_upstream_response_detail(s, "wb_credits summary 200-non-json", 200, &raw);
+        }
         row.message = "响应非 JSON".into();
-        return row;
+        return (row, false);
     };
-    // Authoritative balance first: the 2026-10-24 live response carries
-    // data.TotalCredits ("4339.63") AND BOTH projections of the same credits
-    // (CreditGroups[] AND Packages[]) — summing any combination double-counts.
-    // Prefer the server total; fall back to top-level keys, then Σ Packages[]
-    // (leaf dicts only, CreditGroups excluded by kind-name match).
+    wb_credits_parse(row, base, &headers, agent, b)
+}
+
+fn wb_credits_parse(
+    mut row: CreditRow,
+    base: &str,
+    headers: &[(String, String)],
+    agent: &ureq::Agent,
+    b: Value,
+) -> (CreditRow, bool) {
+    // Authoritative balance first: TotalCredits wins, then top-level keys, then Σ Packages[].
     let balance = num_of(dig(&b, &["TotalCredits"]))
         .or_else(|| num_of(dig(&b, &["RemainingCapacity", "Remaining", "remaining", "TotalRemaining", "Balance", "balance"])))
         .or_else(|| sum_cycle_remain(&b));
-    // v0.5.46: summary data.Packages[] carries NO expiry fields (upstream 2026-09 live
-    // note) — expiry only comes from paid/free-packages lookups keyed by PackageCodes.
-    // Balance stays exactly as before (TotalCredits wins; this only fixes the packs/到期).
     let summary_packs = wb_packages_from(&b);
     let codes = wb_package_codes_from(&b);
     let mut enriched: Vec<Value> = Vec::new();
@@ -272,7 +299,7 @@ pub fn wb_credits(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> Credit
             "get-user-resource-free-packages",
         ] {
             let u = format!("{base}/billing/meter/{suffix}");
-            let (st, b2, _raw2) = http::post_json(agent, &u, &headers, &req);
+            let (st, b2, _raw2) = http::post_json(agent, &u, headers, &req);
             if st == 200 {
                 if let Some(body2) = b2 {
                     enriched.extend(wb_packages_from(&body2));
@@ -284,16 +311,71 @@ pub fn wb_credits(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> Credit
     finalize_wb_packs(&mut packs, chrono::Utc::now().timestamp());
     row.ok = balance.is_some() || !packs.is_empty();
     row.message = if row.ok { String::new() } else { "响应结构未识别".into() };
-    // Upstream semantics restored: a top-level total wins when present;
-    // Σ leaf packs is the fallback for the new-style Packages[] response
-    // (where the top-level `remaining` candidate key may be a non-credit
-    // rate-limit field — trust packs only when no top-level total parsed).
     let pack_sum: f64 = packs.iter().filter_map(|p| p.get("remaining").and_then(|v| v.as_f64())).sum();
     row.balance = Some(balance.unwrap_or(pack_sum)).map(r2);
-    // Null expiry = unknown (never fake NEVER_EXPIRE_TS = 2100-01-01).
     row.earliest_expire = packs.iter().filter_map(|p| p.get("expire_time").and_then(|v| v.as_i64())).min();
     row.packs = packs;
-    row
+    (row, false)
+}
+
+/// WorkBuddy 积分行入口（供 refresh_all 使用，带 401 刷新自愈）。
+pub fn wb_credits(store: &Store, agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> CreditRow {
+    wb_credits_auto_refresh(store, agent, cfg, acc)
+}
+
+/// 401 → 刷新一次 → 重试一次（上游 issue #298 P1-1 积分链口径）：
+/// - 401 先记 last_401_at 可疑标记；刷新成功即落新凭证并重试 summary，
+///   重试也 401 则保留可疑标记（上游 2026-12-24 D 同口径）；
+/// - 刷新被 Auth 拒绝 / 缺 refresh_token → 置位 needs_relogin（reason 主干去重），
+///   文案区分「凭证可能已失效（刷新被上游拒绝），请重新登录」与网络瞬态失败；
+/// - 429/408/网络瞬态刷新失败不标重登，下次调度凭 last_401_at 探活旁路再试。
+fn wb_credits_auto_refresh(store: &Store, agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> CreditRow {
+    let (row, saw_401) = wb_credits_inner(Some(store), agent, cfg, acc);
+    if !saw_401 {
+        return row;
+    }
+    let now_s = chrono::Utc::now().timestamp();
+    let mut file = store.accounts();
+    crate::workbuddy::note_wb_401_mark(&mut file, &acc.user_id, now_s);
+    let _ = store.save_accounts(&file);
+
+    let creds = crate::workbuddy::Creds::from_account(acc);
+    let (new_opt, fail, _detail) = crate::workbuddy::refresh_token_once_ex(agent, &creds, Some(store));
+    match new_opt {
+        Some(new) => {
+            crate::workbuddy::persist_creds(store, &mut file, &acc.user_id, &new);
+            let mut updated = acc.clone();
+            updated.access_token = Some(new.access_token);
+            updated.refresh_token = Some(new.refresh_token);
+            updated.access_token_expires_at = new.expires_at_ms.map(|ms| ms / 1000);
+            updated.refresh_token_expires_at = new.refresh_expires_at_ms.map(|ms| ms / 1000);
+            let (mut row2, saw2) = wb_credits_inner(Some(store), agent, cfg, &updated);
+            if saw2 {
+                // 刷新后的新 token 仍 401：保留 last_401_at（persist_creds 刚清掉，补回）
+                let mut f2 = store.accounts();
+                crate::workbuddy::note_wb_401_mark(&mut f2, &acc.user_id, now_s);
+                let _ = store.save_accounts(&f2);
+                row2.message = "登录态失效（刷新后仍 401）".into();
+            }
+            row2
+        }
+        None if crate::workbuddy::refresh_fail_permanent(fail) => {
+            crate::workbuddy::mark_needs_relogin(
+                store,
+                &mut file,
+                &acc.user_id,
+                "积分取数刷新凭证被上游拒绝（凭证级失效），需重新登录",
+            );
+            let mut r = row;
+            r.message = "凭证可能已失效（刷新被上游拒绝），请重新登录".into();
+            r
+        }
+        None => {
+            let mut r = row;
+            r.message = "登录态失效（401），刷新暂时失败稍后重试".into();
+            r
+        }
+    }
 }
 
 
@@ -662,7 +744,7 @@ fn short(s: &str) -> String {
 pub fn account_balance(agent: &ureq::Agent, cfg: &AppConfig, acc: &Account) -> Option<i64> {
     let row = match acc.app.as_str() {
         crate::store::APP_TRAE => trae_credits(agent, cfg, acc),
-        crate::store::APP_WB => wb_credits(agent, cfg, acc),
+        crate::store::APP_WB => wb_credits_inner(None, agent, cfg, acc).0,
         _ => return None,
     };
     if !row.ok {
@@ -683,7 +765,7 @@ pub fn refresh_all(store: &Store, cfg: &AppConfig) -> Value {
         }
         let row = match a.app.as_str() {
             APP_TRAE => trae_credits(&agent, cfg, a),
-            APP_WB => wb_credits(&agent, cfg, a),
+            APP_WB => wb_credits(store, &agent, cfg, a),
             _ => continue,
         };
         rows.push(row);
