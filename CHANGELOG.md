@@ -2,6 +2,10 @@
 
 本文件为 KernelSU / Magisk 自动更新弹窗的更新日志来源（`update.json` 的 `changelog` 字段指向本文件的 raw 纯 Markdown 地址）。
 
+## v0.5.52
+
+- **底栏尾部圆钮与底栏等高对齐**：账号页「＋（添加账号）」/ 日志页「刷新日志」的尾部玻璃圆钮此前用 `GlassIconButton` 默认直径 44dp，而底栏胶囊高度是 52dp（大字模式下 68dp），且 `GlassNavigationBarLayout` 对尾部操作只做垂直居中、不会拉伸，所以按钮看起来比底栏矮一圈。现在按官方文档显式给尾部 `GlassIconButton` 传 `size = navHeight`（普通 52dp / 大字模式 68dp），圆钮直径与胶囊高度完全一致、上下齐平，仍保持正圆玻璃质感；其余功能与行为不变。
+
 ## v0.5.51
 
 - **底栏独立尾部操作**：账号页「＋（添加账号）」与日志页「刷新日志」两个按钮不再悬浮在底栏上方，改为 miuix `GlassNavigationBar` 的官方尾部操作 `trailingAction` + `GlassIconButton` 玻璃圆钮——与底栏胶囊同一层级、同一行、位于胶囊外右侧并共享底栏显隐动画；主页与设置页不显示，原悬浮 FAB 与专用 `FabIcon` 移除，Snackbar 底部避让同步收拢。

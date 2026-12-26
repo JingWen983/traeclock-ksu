@@ -775,6 +775,7 @@ fun TraeClockApp() {
                                     GlassIconButton(
                                         onClick = { if (tab == 1) showAddSheet = true else logRefreshTick++ },
                                         backdrop = backdrop,
+                                        size = navHeight,
                                     ) {
                                         Symbol(
                                             symbol = if (tab == 1) MiuixIcons.Symbol.Add else MiuixIcons.Symbol.Refresh,
