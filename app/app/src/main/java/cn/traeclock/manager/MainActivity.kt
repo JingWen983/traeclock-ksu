@@ -26,7 +26,6 @@ import top.yukonga.miuix.kmp.glass.GlassDialog
 import top.yukonga.miuix.kmp.glass.GlassDialogButton
 import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
 import top.yukonga.miuix.kmp.glass.GlassBottomSheet
-import top.yukonga.miuix.kmp.glass.GlassFloatingActionButton
 import top.yukonga.miuix.kmp.glass.GlassCard
 import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
 import top.yukonga.miuix.kmp.glass.GlassTextField
@@ -54,7 +53,6 @@ import top.yukonga.miuix.kmp.icon.symbol.Notes
 import top.yukonga.miuix.kmp.icon.symbol.Refresh
 import top.yukonga.miuix.kmp.icon.symbol.Settings
 import top.yukonga.miuix.kmp.symbol.Symbol
-import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
@@ -106,6 +104,7 @@ import androidx.compose.foundation.gestures.AnchoredDraggableState
 import androidx.compose.foundation.gestures.DraggableAnchors
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.anchoredDraggable
+import androidx.compose.foundation.gestures.animateTo
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -171,25 +170,6 @@ fun pagePadding(base: PaddingValues): PaddingValues {
 }
 
 
-/** FAB icon with a fake-bold pass: variable symbol glyphs are hairline
- *  strokes that look thin on a primary-colored FAB; two sub-pixel offset
- *  copies visually thicken the strokes. */
-@Composable
-private fun FabIcon(symbol: VariableSymbol, contentDescription: String) {
-    Box {
-        Symbol(
-            symbol = symbol,
-            contentDescription = null,
-            tint = MiuixTheme.colorScheme.onPrimary,
-            modifier = Modifier.offset(x = 0.5.dp, y = 0.5.dp),
-        )
-        Symbol(
-            symbol = symbol,
-            contentDescription = contentDescription,
-            tint = MiuixTheme.colorScheme.onPrimary,
-        )
-    }
-}
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -627,7 +607,7 @@ fun TraeClockApp() {
                             .fillMaxWidth()
                             .heightIn(max = 220.dp)
                             .padding(horizontal = 16.dp)
-                            .padding(bottom = if (showAbout) navInset + 12.dp else if (tab == 1 || tab == 2) barSpace + 76.dp else barSpace + 8.dp),
+                            .padding(bottom = if (showAbout) navInset + 12.dp else barSpace + 8.dp),
                     )
                 },
             ) { innerPadding ->
@@ -790,24 +770,24 @@ fun TraeClockApp() {
                             onSelect = { tab = it },
                             backdrop = backdrop,
                             height = navHeight,
+                            trailingAction = if (tab == 1 || tab == 2) {
+                                {
+                                    GlassIconButton(
+                                        onClick = { if (tab == 1) showAddSheet = true else logRefreshTick++ },
+                                        backdrop = backdrop,
+                                    ) {
+                                        Symbol(
+                                            symbol = if (tab == 1) MiuixIcons.Symbol.Add else MiuixIcons.Symbol.Refresh,
+                                            contentDescription = if (tab == 1) "添加账号" else "刷新日志",
+                                            tint = MiuixTheme.colorScheme.onBackground,
+                                        )
+                                    }
+                                }
+                            } else null,
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .padding(horizontal = 14.dp),
                         )
-                    }
-                    if (!showAbout && (tab == 1 || tab == 2)) {
-                        GlassFloatingActionButton(
-                            onClick = { if (tab == 1) showAddSheet = true else logRefreshTick++ },
-                            backdrop = backdrop,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(end = 28.dp, bottom = barSpace + 12.dp),
-                        ) {
-                            FabIcon(
-                                if (tab == 1) MiuixIcons.Symbol.Add else MiuixIcons.Symbol.Refresh,
-                                if (tab == 1) "添加账号" else "刷新日志",
-                            )
-                        }
                     }
                 }
             }
