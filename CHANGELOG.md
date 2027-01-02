@@ -2,6 +2,19 @@
 
 本文件为 KernelSU / Magisk 自动更新弹窗的更新日志来源（`update.json` 的 `changelog` 字段指向本文件的 raw 纯 Markdown 地址）。
 
+## v0.5.54
+
+**同步上游代码：对齐 TraeWorkAssistant `main de5082ec`**（上游最新 Release 仍为 `v3.9.15`，本次覆盖 `d2d55832` 之后至 `2026-12-27` 的 4 个上游提交，仅移植属于本模块签到/续期链路的部分；App 界面与 Trae 签到链路无改动）。
+
+- **WB `refresh token revoked` 不再误导「重登即可恢复」（上游 #312）**：`refresh_fail_hint` 新增 `revoked` / `rotated` 分支（排在封禁词之后、`invalid_grant` 之前）。遇到上游返回 `invalid_grant: refresh token revoked`（如 `12153` 整族吊销）时，明确提示「多见于 RT 轮换挤兑或设备校验拦截：先确认该账号没有同时在官方客户端/其他机器/其他工具中登录刷新，断开其他刷新源后再重新登录」，避免重登后很快再次被吊销。
+- **新增 RT 指纹诊断 `rt_fp12`（上游 #312 P2，不落明文）**：取 RT 的 SHA-256 前 12 位十六进制，写入 App 可见的 `logs/checkin.log` 与账号 `relogin_reason`：
+  - 刷新被上游拒绝（HTTP 4xx 凭证级拒绝）时记录本次提交的 `RT fp`；
+  - 刷新成功且服务端轮换了 `refreshToken` 时记录 `RT 已轮换 fp 旧→新`；
+  - 预刷新、签到 401 刷新、积分 401 刷新被凭证级拒绝时，`relogin_reason` 附上 `提交 RT fp=`（预刷新原因同时附上处置提示），便于对照日志判断 RT 是否被本模块之外的一方轮换。
+- **刷新落库失败先重试再报警（对齐上游 #316 退避重试口径）**：刷新拿到新凭证后写 `accounts.json` 失败时，先短退避（200ms / 400ms）重试最多 3 次，减少手机闪存瞬时 I/O 抖动导致的新 RT 丢失；最终仍失败时日志注明已重试 3 次，若本次 RT 已轮换还会附上新旧 RT 指纹，方便定位「服务端已轮换但本地未存下」。
+- **明确不移植的上游改动（非签到链路或平台不支持）**：CN 聊天模型请求的 `x-device-token`（依赖 Windows 客户端闭源 `turing_sdk.node` + Node 子进程，上游未加到签到/积分/刷新请求头）、UA `CLI/<v>` 客户端目录解析（仅聊天 UA）、Trae `create_agent_task` 的 U002 准入头与工具名册（#314，对话接口非签到接口）、WorkBuddy 客户端慢启动 120 秒切换确认窗口（Windows 切换器）、Qoder 10605 排队租约（Qoder 签到已下线）、CodeArts 护栏拒答与 Stronghold vault 写锁调整（不支持 CodeArts / 无该存储层）。
+- 测试：Rust 单测 105 → **108**（新增 3 项全部通过，`cargo check --workspace --all-targets` 0 警告）。
+
 ## v0.5.53
 
 - **修复左滑后点击「删除」无反应**：账号卡前景的 `anchoredDraggable` 拖拽命中区之前放在 `.offset` 之前，卡片滑开后其透明命中区仍覆盖整行宽度，把右侧露出的「删除」按钮点击截走了。现将 `.offset` 调整到 `.anchoredDraggable` 之前，让拖拽/点击命中区随卡片一起平移，露出区域点击落到删除按钮 → 正常弹出二次确认 `GlassDialog`；并去掉点击时重复的收起动画调用（由现有 `LaunchedEffect` 统一收起）。

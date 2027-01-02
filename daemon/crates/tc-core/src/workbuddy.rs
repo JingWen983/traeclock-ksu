@@ -58,6 +58,13 @@ pub fn derive_device_fingerprint(uid: &str, kind: &str) -> Option<String> {
     Some(sha256_hex(&format!("wb-fingerprint:{kind}:{uid}"))[..32].to_string())
 }
 
+/// refresh token 指纹（上游 issue #312 P2 `rt_fp12`）：sha256 前 6 字节 → 12 位小写 hex。
+/// 用于刷新链日志与重登原因的「RT 轮换挤兑」诊断——对照 fp 序列可判定 RT 是否被
+/// 非本工具一方（官方客户端/他机/其他网关工具）刷新轮换；绝不落 RT 明文。
+pub fn rt_fp12(rt: &str) -> String {
+    sha256_hex(rt)[..12].to_string()
+}
+
 // ── creds ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -170,6 +177,8 @@ pub fn refresh_fail_permanent(f: RefreshFail) -> bool {
 /// `store` 提供时把非 200 / 200 非 JSON 原始响应脱敏落入 checkin.log（上游 3.9.15
 /// log_upstream_response_detail 口径）。成功时 fail 槽沿用上游 _ex 的 NoRefreshToken
 /// 占位，消费方按 new.is_some() 先判成功（或取 fail_out）。
+/// 同时按上游 issue #312 P2 把刷新被拒（Auth）的提交 RT 指纹与刷新成功的 RT 轮换
+/// 指纹序列落入 checkin.log（仅 12 位哈希前缀，不落明文）。
 pub fn refresh_token_once_ex(
     agent: &ureq::Agent,
     creds: &Creds,
@@ -191,6 +200,13 @@ pub fn refresh_token_once_ex(
         }
         let fail = classify_refresh_status(status);
         let detail = if matches!(fail, RefreshFail::Auth) {
+            if let Some(s) = store {
+                let who = if creds.uid.is_empty() { "unknown" } else { creds.uid.as_str() };
+                s.append_checkin_log(&format!(
+                    "wb: 账号 {who} 刷新被拒（HTTP {status}），提交 RT fp={}——若刚轮换即失效，排查官方客户端/他机/其他工具同号登录",
+                    rt_fp12(&creds.refresh_token)
+                ));
+            }
             refresh_fail_detail(body.as_ref(), &_raw)
         } else {
             None // 瞬态结论不携带上游细节，调用方走「稍后自动重试」干净文案
@@ -211,7 +227,17 @@ pub fn refresh_token_once_ex(
     let mut out = creds.clone();
     out.access_token = acc;
     let ref_tok = dig(&body, &["refreshToken"]).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    if !ref_tok.is_empty() {
+    if !ref_tok.is_empty() && ref_tok != creds.refresh_token {
+        if let Some(s) = store {
+            let who = if creds.uid.is_empty() { "unknown" } else { creds.uid.as_str() };
+            s.append_checkin_log(&format!(
+                "wb: 账号 {who} 刷新成功，RT 已轮换 fp {}→{}",
+                rt_fp12(&creds.refresh_token),
+                rt_fp12(&ref_tok)
+            ));
+        }
+        out.refresh_token = ref_tok;
+    } else if !ref_tok.is_empty() {
         out.refresh_token = ref_tok;
     }
     // v0.5.28（上游第五/六轮收敛）：expiresIn/refreshExpiresIn 宽容解析——
@@ -285,7 +311,9 @@ pub fn refresh_fail_detail(parsed: Option<&Value>, raw: &str) -> Option<String> 
 
 /// 上游错误细节 → 用户可读处置提示（上游 refresh_fail_hint，issue #118）：
 /// 封禁/限制关键词优先于会话失效词（防混合文案被误安抚为「重登可恢复」）；
-/// 不含 forbidden（WAF/HTTP 403 拦截页普遍含该词，避免误判封禁）。
+/// 其次 `revoked`/`rotated` 整族吊销单列（issue #312：常见于 RT 轮换挤兑/设备校验，
+/// 直接重登而不先断其他刷新源会再次被吊销）；不含 forbidden（WAF/HTTP 403 拦截页
+/// 普遍含该词，避免误判封禁）。
 pub fn refresh_fail_hint(detail: &str) -> &'static str {
     let d = detail.to_ascii_lowercase();
     if d.contains("disabled")
@@ -294,6 +322,8 @@ pub fn refresh_fail_hint(detail: &str) -> &'static str {
         || d.contains("blocked")
     {
         "疑似账号被禁用/限制，请到官方平台确认"
+    } else if d.contains("revoked") || d.contains("rotated") {
+        "refresh token 已被服务端吊销（多见于 RT 轮换挤兑或设备校验拦截）：先确认该账号没有同时在官方客户端/其他机器/其他工具中登录刷新，断开其他刷新源后再重新登录"
     } else if d.contains("invalid_grant") || d.contains("session") || d.contains("token is not active") {
         "服务端会话已失效（被迫下线，非账号封禁），重新登录即可恢复"
     } else {
@@ -689,7 +719,12 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
                 // 账号不受 lazy 门触发或沿用原凭证试签）。
                 let mut reason = "凭证刷新被上游拒绝（凭证级失效），需重新登录".to_string();
                 if let Some(d) = detail.as_deref() {
-                    reason.push_str(&format!("；上游: {d}"));
+                    reason.push_str(&format!("；上游: {d}（{}）", refresh_fail_hint(d)));
+                }
+                // issue #312 P2：提交的 RT 指纹落原因（挤兑诊断锚点，不落明文）。
+                // 无 RT 时不落空串哈希噪声；位于「；上游:」后不影响主干去重。
+                if !creds.refresh_token.is_empty() {
+                    reason.push_str(&format!("；提交 RT fp={}", rt_fp12(&creds.refresh_token)));
                 }
                 mark_needs_relogin(store, &mut accounts_file_mut, &aid, &reason);
                 let message = match detail.as_deref() {
@@ -761,6 +796,11 @@ pub fn run_round(store: &Store, cfg: &AppConfig, sink: &mut dyn Sink) -> Value {
                         let reason = match fail_detail.as_deref() {
                             Some(d) => format!("{reason}；上游: {d}"),
                             None => reason,
+                        };
+                        let reason = if !creds.refresh_token.is_empty() {
+                            format!("{reason}；提交 RT fp={}", rt_fp12(&creds.refresh_token))
+                        } else {
+                            reason
                         };
                         mark_needs_relogin(store, &mut accounts_file_mut, &aid, &reason);
                         message = match fail_detail.as_deref() {
@@ -899,6 +939,14 @@ pub(crate) fn clear_wb_401_mark(file: &mut crate::store::AccountsFile, uid: &str
 }
 
 pub fn persist_creds(store: &Store, file: &mut crate::store::AccountsFile, uid: &str, creds: &Creds) {
+    // 覆盖前先取旧 RT：若落库最终失败且 RT 已轮换，日志附新旧指纹锚点（上游 wb_upstream
+    // refreshed_unsaved 口径——「已轮换且无法持久化」最需要 fp 对照）。
+    let old_rt = file
+        .accounts
+        .iter()
+        .find(|a| a.app == APP_WB && a.user_id == uid)
+        .and_then(|a| a.refresh_token.clone())
+        .unwrap_or_default();
     for a in file.accounts.iter_mut() {
         if a.app == APP_WB && a.user_id == uid {
             a.access_token = Some(creds.access_token.clone());
@@ -911,12 +959,30 @@ pub fn persist_creds(store: &Store, file: &mut crate::store::AccountsFile, uid: 
             a.updated_at = Some(crate::util::now_iso_local());
         }
     }
-    // 上游审查 C-M2：RT 一次性轮换下旧 RT 已作废，落盘失败必须显式留痕，不能静默吞错。
-    if let Err(e) = store.save_accounts(file) {
-        store.append_checkin_log(&format!(
-            "wb: 账号 {uid} 刷新成功但落库失败（{e}）——新凭证仅本轮内存有效，重启后需重新登录"
+    // 上游审查 C-M2 + #316 退避重试口径：RT 一次性轮换下旧 RT 已作废，先短退避重试
+    // 3 次（本端 JSON 原子替换无 vault 写锁，重试主要兜 Android 闪存瞬时 I/O 抖动）；
+    // 仍失败则显式留痕，绝不静默吞错。
+    let mut last_err = String::new();
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200 * attempt));
+        }
+        match store.save_accounts(file) {
+            Ok(()) => return,
+            Err(e) => last_err = e,
+        }
+    }
+    let mut msg = format!(
+        "wb: 账号 {uid} 刷新成功但落库失败（{last_err}，已重试 3 次）——新凭证仅本轮内存有效，重启后需重新登录"
+    );
+    if !creds.refresh_token.is_empty() && creds.refresh_token != old_rt {
+        msg.push_str(&format!(
+            "（RT 已轮换 fp {}→{}）",
+            rt_fp12(&old_rt),
+            rt_fp12(&creds.refresh_token)
         ));
     }
+    store.append_checkin_log(&msg);
 }
 
 /// reason 主干（「；上游: {detail}」之前的稳定部分，上游 relogin_reason_trunk）。
@@ -1104,6 +1170,7 @@ mod tests {
             refresh_fail_hint("session revoked (account banned)"),
             "疑似账号被禁用/限制，请到官方平台确认"
         );
+        // 封禁词优先于 revoked（上游 issue #312 分级顺序）
         assert_eq!(
             refresh_fail_hint("invalid_grant: Session doesn't have required client"),
             "服务端会话已失效（被迫下线，非账号封禁），重新登录即可恢复"
@@ -1197,5 +1264,50 @@ mod tests {
         assert!(!store.accounts().accounts[0].needs_relogin);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rt_fp12_stable_hex_and_distinct() {
+        let a = rt_fp12("eyJhbGciOi.example.refresh.token.a");
+        let a2 = rt_fp12("eyJhbGciOi.example.refresh.token.a");
+        let b = rt_fp12("eyJhbGciOi.example.refresh.token.b");
+        assert_eq!(a, a2);
+        assert_eq!(a.len(), 12);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(a, b);
+        assert_eq!(rt_fp12("").len(), 12);
+    }
+
+    #[test]
+    fn refresh_fail_hint_revoked_and_rotated_distinct_from_session_expired() {
+        let upstream_12153 = "12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)";
+        let h1 = refresh_fail_hint(upstream_12153);
+        assert!(h1.contains("吊销"), "{h1}");
+        assert!(h1.contains("轮换挤兑"), "{h1}");
+        assert!(h1.contains("断开其他刷新源"), "{h1}");
+        assert!(!h1.contains("重登即可恢复"), "{h1}");
+        assert!(!h1.contains("重新登录即可恢复"), "{h1}");
+
+        let h2 = refresh_fail_hint("token has been rotated");
+        assert!(h2.contains("吊销") && h2.contains("轮换挤兑"), "{h2}");
+
+        // 封禁词优先于 revoked / rotated
+        assert_eq!(
+            refresh_fail_hint("account disabled: refresh token revoked"),
+            "疑似账号被禁用/限制，请到官方平台确认"
+        );
+        // 不含 revoked/rotated 的普通 invalid_grant 仍归会话失效
+        assert_eq!(
+            refresh_fail_hint("invalid_grant: bad credentials"),
+            "服务端会话已失效（被迫下线，非账号封禁），重新登录即可恢复"
+        );
+    }
+
+    #[test]
+    fn relogin_reason_trunk_handles_upstream_detail_followed_by_rt_fp() {
+        let r1 = format!("凭证刷新被上游拒绝（凭证级失效），需重新登录；上游: detail-A（提示A）；提交 RT fp={}", rt_fp12("rt-1"));
+        let r2 = format!("凭证刷新被上游拒绝（凭证级失效），需重新登录；上游: detail-B（提示B）；提交 RT fp={}", rt_fp12("rt-2"));
+        assert_eq!(relogin_reason_trunk(&r1), "凭证刷新被上游拒绝（凭证级失效），需重新登录");
+        assert_eq!(relogin_reason_trunk(&r1), relogin_reason_trunk(&r2));
     }
 }

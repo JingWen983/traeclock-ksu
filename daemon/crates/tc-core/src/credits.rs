@@ -340,7 +340,7 @@ fn wb_credits_auto_refresh(store: &Store, agent: &ureq::Agent, cfg: &AppConfig, 
     let _ = store.save_accounts(&file);
 
     let creds = crate::workbuddy::Creds::from_account(acc);
-    let (new_opt, fail, _detail) = crate::workbuddy::refresh_token_once_ex(agent, &creds, Some(store));
+    let (new_opt, fail, detail) = crate::workbuddy::refresh_token_once_ex(agent, &creds, Some(store));
     match new_opt {
         Some(new) => {
             crate::workbuddy::persist_creds(store, &mut file, &acc.user_id, &new);
@@ -360,12 +360,19 @@ fn wb_credits_auto_refresh(store: &Store, agent: &ureq::Agent, cfg: &AppConfig, 
             row2
         }
         None if crate::workbuddy::refresh_fail_permanent(fail) => {
-            crate::workbuddy::mark_needs_relogin(
-                store,
-                &mut file,
-                &acc.user_id,
-                "积分取数刷新凭证被上游拒绝（凭证级失效），需重新登录",
-            );
+            // 上游 issue #312 P2 同口径：reason 记录上游 detail（主干去重按「；上游:」前截断）
+            // 与提交 RT 指纹；积分行对外 message 保持简短不变
+            let mut reason = "积分取数刷新凭证被上游拒绝（凭证级失效），需重新登录".to_string();
+            if let Some(d) = detail.as_deref() {
+                reason.push_str(&format!("；上游: {d}"));
+            }
+            if !creds.refresh_token.is_empty() {
+                reason.push_str(&format!(
+                    "；提交 RT fp={}",
+                    crate::workbuddy::rt_fp12(&creds.refresh_token)
+                ));
+            }
+            crate::workbuddy::mark_needs_relogin(store, &mut file, &acc.user_id, &reason);
             let mut r = row;
             r.message = "凭证可能已失效（刷新被上游拒绝），请重新登录".into();
             r
